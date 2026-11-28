@@ -5,6 +5,7 @@ import time
 import re
 import math
 import requests
+import yaml
 
 
 _WORD_CUE = re.compile(r'<(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)>')
@@ -61,6 +62,50 @@ def normalize_lyrics(result):
             'source': str(result.get('source') or '')[:256]}
 
 
+def normalize_lyricsfile(raw):
+    if not isinstance(raw, str) or len(raw) > 262144:
+        return None
+    try:
+        document = yaml.safe_load(raw)
+    except (yaml.YAMLError, RecursionError):
+        return None
+    source = document.get('lines') if isinstance(document, dict) else None
+    if not isinstance(source, list):
+        return None
+    lines = []
+    remaining = 64000
+    for item in source[:2000]:
+        if not isinstance(item, dict):
+            continue
+        text, start = item.get('text'), item.get('start_ms')
+        if not isinstance(text, str) or not text.strip() or type(start) is not int or start < 0:
+            continue
+        if len(text) > remaining:
+            break
+        remaining -= len(text)
+        line = {'text': text, 'start_ms': start}
+        words = item.get('words')
+        if isinstance(words, list) and 0 < len(words) <= 128:
+            cues = []
+            previous = start
+            for word in words:
+                if not isinstance(word, dict):
+                    break
+                label, cue = word.get('text'), word.get('start_ms')
+                if not isinstance(label, str) or len(label) > len(text) or type(cue) is not int or cue < previous:
+                    break
+                cues.append({'text': label, 'start_ms': cue})
+                previous = cue
+            if len(cues) == len(words) and ''.join(word['text'] for word in cues).strip() == text.strip():
+                line['words'] = cues
+        lines.append(line)
+    lines.sort(key=lambda line: line['start_ms'])
+    if not any(line.get('words') for line in lines):
+        return None
+    return {'available': True, 'text': '\n'.join(line['text'] for line in lines),
+            'lines': lines, 'source': 'LRCLIB'}
+
+
 def synced_fallback(video, provider, playlist):
     """Use exact public metadata and duration to avoid matching another recording."""
     try:
@@ -99,6 +144,9 @@ def synced_fallback(video, provider, playlist):
             result = json.loads(payload)
         if abs(float(result.get('duration') or 0) - duration) > 5:
             return None
+        word_synced = normalize_lyricsfile(result.get('lyricsfile')) if result.get('hasWordSync') else None
+        if word_synced:
+            return word_synced
         raw = result.get('syncedLyrics')
         if not isinstance(raw, str):
             return None
@@ -142,8 +190,10 @@ class BrowserLyrics:
             if not result or not result.get('lyrics'):
                 result = provider.get_lyrics(browse)
         normalized = normalize_lyrics(result)
-        if not normalized['lines']:
-            normalized = synced_fallback(video, provider, playlist) or normalized
+        if not any(line.get('words') for line in normalized['lines']):
+            fallback = synced_fallback(video, provider, playlist)
+            if fallback and (not normalized['lines'] or any(line.get('words') for line in fallback['lines'])):
+                normalized = fallback
         with self.lock:
             self.entries[key] = (self.now() + (3600 if normalized['lines'] else 60), normalized)
             while len(self.entries) > self.limit:

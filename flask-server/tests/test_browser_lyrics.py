@@ -90,3 +90,20 @@ class BrowserLyricsTests(TestCase):
             {'text': 'world!', 'start_ms': 1750},
         ])
         self.assertNotIn('words', second)
+
+    def test_native_word_sync_takes_priority_over_line_sync(self):
+        import json
+        provider = mock.Mock()
+        provider.get_watch_playlist.return_value = {'lyrics': 'browse', 'tracks': [
+            {'videoId': 'AAAAAAAAAAA', 'title': 'Song', 'artists': [{'name': 'Artist'}], 'length': '3:00'}
+        ]}
+        provider.get_lyrics.return_value = {'lyrics': [{'text': 'Hello world', 'start_time': 1000}]}
+        response = mock.MagicMock(status_code=200)
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [json.dumps({
+            'duration': 180, 'hasWordSync': True,
+            'lyricsfile': "lines:\n- text: Hello world\n  start_ms: 1000\n  words:\n  - text: 'Hello '\n    start_ms: 1000\n  - text: world\n    start_ms: 1500\n",
+        }).encode()]
+        with mock.patch('browser_lyrics.requests.get', return_value=response):
+            result = BrowserLyrics().get('alice', 'AAAAAAAAAAA', provider)
+        self.assertEqual(result['lines'][0]['words'][1]['start_ms'], 1500)

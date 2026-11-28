@@ -3,3 +3,4 @@
 -r browser-auth/requirements.txt
 pytest>=8,<9
 pip-audit
+PyYAML==6.0.3
