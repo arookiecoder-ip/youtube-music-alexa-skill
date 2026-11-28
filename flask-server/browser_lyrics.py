@@ -84,6 +84,9 @@ def normalize_lyricsfile(raw):
             break
         remaining -= len(text)
         line = {'text': text, 'start_ms': start}
+        end = item.get('end_ms')
+        if type(end) is int and end > start:
+            line['end_ms'] = end
         words = item.get('words')
         if isinstance(words, list) and 0 < len(words) <= 128:
             cues = []

@@ -108,4 +108,12 @@
 #np-lyrics-panel.lyric-seek .np-lyric-line { transition:none; }
 #np-lyrics-timing-note { margin: 0 50px 12px 6px; color: var(--muted); font-size: 13px; }
 #np-lyrics-lines .np-lyric-line.current .np-lyric-word { opacity: .52; }
+#np-lyrics-lines .np-lyric-line.current .sung-word,
 #np-lyrics-lines .np-lyric-line.current .current-word { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  #np-lyrics-lines .np-lyric-line.current .current-word {
+    background: linear-gradient(to right, #fff var(--word-fill, 0%), rgba(255,255,255,.52) min(100%, calc(var(--word-fill, 0%) + 8%)));
+    background-clip: text;
+    color: transparent;
+  }
+}

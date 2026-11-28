@@ -17,7 +17,8 @@
     panel.hidden = !selected; queue.hidden = selected;
     romanizeButton.hidden = !selected;
     if (selected) followAfter = 0;
-    if (selected) { active = -1; tick(); }
+    if (selected) tick();
+    syncAnimation();
   }
   tab.onclick = () => {
     select(true);
@@ -174,6 +175,8 @@
       paint(result);
     } catch (_) { if (request === revision) { tab.disabled = true; tab.title = 'Lyrics unavailable for this song'; } }
   }
+  let frame = 0;
+  let lastScrollCheck = -Infinity;
   function tick(seekPosition) {
     if (!selected || document.hidden || !data?.lines?.length) return;
     const local = window.browserPlayback;
@@ -195,15 +198,37 @@
       if (previous !== current) {
         previous?.classList.remove('current-word');
         current?.classList.add('current-word');
+        for (let i = 0; i < words.length; i++) {
+          line.children[i].classList.toggle('sung-word', i < currentWord);
+        }
+      }
+      if (current && !reduced.matches) {
+        const start = words[currentWord].start_ms;
+        const end = words[currentWord + 1]?.start_ms ?? data.lines[active].end_ms
+          ?? Math.min(start + 700, data.lines[active + 1]?.start_ms ?? Infinity);
+        const progress = Math.max(0, Math.min(1, (position - start) / Math.max(1, end - start)));
+        current.style.setProperty('--word-fill', (progress * 100).toFixed(1) + '%');
       }
     }
-    if (line && performance.now() >= followAfter) {
+    const now = performance.now();
+    if (line && now >= followAfter && (seekPosition !== undefined || now - lastScrollCheck >= 250)) {
+      lastScrollCheck = now;
       const target = Math.max(0, line.offsetTop - panel.clientHeight * .38);
       if (Math.abs(panel.scrollTop - target) > 8) panel.scrollTo({top:target, behavior:reduced.matches || panel.classList.contains('lyric-seek') ? 'instant' : 'smooth'});
     }
   }
-  const clock = setInterval(tick, 80);
+  function animate() {
+    frame = 0;
+    tick();
+    if (selected && !document.hidden) frame = requestAnimationFrame(animate);
+  }
+  function syncAnimation() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = selected && !document.hidden ? requestAnimationFrame(animate) : 0;
+  }
+  document.addEventListener('visibilitychange', syncAnimation);
   window.addEventListener('musicbox:track', trackChanged);
-  window.addEventListener('pagehide', () => clearInterval(clock));
+  window.addEventListener('pagehide', () => { if (frame) cancelAnimationFrame(frame); frame = 0; });
+  window.addEventListener('pageshow', syncAnimation);
   trackChanged();
 })();
