@@ -10,7 +10,9 @@
   const cache = new Map();
   let video = '', revision = 0, data = null, active = -1, selected = false, followAfter = 0;
   let originals = [], romanized = null, romanizedWords = [], showingRomanized = false, romanizerLoading = null;
+  let seekSelection = null;
   function select(lyrics) {
+    seekSelection = null;
     selected = lyrics && !tab.disabled;
     tab.setAttribute('aria-selected', String(selected)); queueTab.setAttribute('aria-selected', String(!selected));
     tab.tabIndex = selected ? 0 : -1; queueTab.tabIndex = selected ? -1 : 0;
@@ -135,11 +137,20 @@
         line.onclick = async () => {
           if (lineVideo !== video || !window.progress?.seekTo) return;
           followAfter = 0;
+          const position = timed[index].start_ms;
+          const selection = { index, position, pending: true, expires: performance.now() + 8000 };
+          seekSelection = selection;
+          panel.scrollTo({ top: panel.scrollTop, behavior: 'instant' });
           panel.classList.add('lyric-seek');
-          tick(timed[index].start_ms);
-          await window.progress.seekTo(timed[index].start_ms);
-          tick();
-          requestAnimationFrame(() => requestAnimationFrame(() => panel.classList.remove('lyric-seek')));
+          tick(position);
+          try {
+            await window.progress.seekTo(position);
+          } finally {
+            selection.pending = false;
+            requestAnimationFrame(() => {
+              if (seekSelection === selection || !seekSelection) panel.classList.remove('lyric-seek');
+            });
+          }
         };
       }
       fragment.append(line);
@@ -181,8 +192,14 @@
     if (!selected || document.hidden || !data?.lines?.length) return;
     const local = window.browserPlayback;
     const position = seekPosition ?? (local?.owns() ? local.audio.currentTime * 1000 : window.progress?.livePosition ? window.progress.livePosition() : Number($('progress-track')?.getAttribute('aria-valuenow') || 0) * 1000);
+    if (seekSelection && !seekSelection.pending &&
+        (Math.abs(position - seekSelection.position) < 500 || performance.now() >= seekSelection.expires)) {
+      seekSelection.confirmed = true;
+    }
     let next = -1;
     for (let i = 0; i < data.lines.length; i++) { if (position >= data.lines[i].start_ms) next = i; else break; }
+    if (seekSelection && !seekSelection.confirmed) next = seekSelection.index;
+    if (seekSelection?.confirmed && next !== seekSelection.index) seekSelection = null;
     if (next !== active) {
       if (lines.children[active]) { lines.children[active].classList.remove('current'); lines.children[active].removeAttribute('aria-current'); }
       active = next;
@@ -211,7 +228,7 @@
       }
     }
     const now = performance.now();
-    if (line && now >= followAfter && (seekPosition !== undefined || now - lastScrollCheck >= 250)) {
+    if (line && !seekSelection && now >= followAfter && (seekPosition !== undefined || now - lastScrollCheck >= 250)) {
       lastScrollCheck = now;
       const target = Math.max(0, line.offsetTop - panel.clientHeight * .38);
       if (Math.abs(panel.scrollTop - target) > 8) panel.scrollTo({top:target, behavior:reduced.matches || panel.classList.contains('lyric-seek') ? 'instant' : 'smooth'});
