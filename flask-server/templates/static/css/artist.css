@@ -142,9 +142,8 @@
     content: '';
     position: absolute;
     inset: 0;
-    /* Finish on the artist page's true black so the artwork fades cleanly
-       into the songs section. */
-    background: linear-gradient(to top, #000 0%, rgba(0,0,0,0.6) 40%, rgba(0,0,0,0) 100%);
+    /* Match the page surface at the artwork edge. */
+    background: linear-gradient(to top, var(--bg) 0%, rgba(0,0,0,0.58) 37%, transparent 100%);
     z-index: 1;
   }
   #artist-hero::after {

@@ -978,14 +978,21 @@ function renderResults() {
      
      if (data.all[0].category === 'Top result' || data.all[0].resultType === 'artist' || data.all[0].resultType === 'song') {
         topResult = data.all[0];
-        let idx = 1;
+        remaining = data.all.slice(1);
         if (topResult.resultType === 'artist') {
-           while(idx < data.all.length && data.all[idx].resultType === 'song' && topSongs.length < 3) {
-              topSongs.push(data.all[idx]);
-              idx++;
-           }
+           const artistName = String(topResult.name || topResult.title || '').trim().toLowerCase();
+           const artistId = topResult.browseId;
+           topSongs = remaining.filter(song => {
+              if (song.resultType !== 'song') return false;
+              const credits = song.artists?.length ? song.artists : [{name: song.artist}];
+              return credits.some(credit => {
+                 const creditId = credit?.id || credit?.browseId;
+                 if (creditId && artistId) return creditId === artistId;
+                 return !!artistName && String(credit?.name || '').trim().toLowerCase() === artistName;
+              });
+           }).slice(0, 3);
+           remaining = remaining.filter(song => !topSongs.includes(song));
         }
-        remaining = data.all.slice(idx);
      } else {
         remaining = data.all;
      }
