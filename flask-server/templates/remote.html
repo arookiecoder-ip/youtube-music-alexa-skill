@@ -48,6 +48,7 @@
 <link rel="stylesheet" href="/static/css/toast.css?v={{ asset_v }}">
 <link rel="stylesheet" href="/static/css/recs.css?v={{ asset_v }}">
 <link rel="stylesheet" href="/static/css/home.css?v={{ asset_v }}">
+<link rel="stylesheet" href="/static/css/jam-modal.css?v={{ asset_v }}">
 <link rel="stylesheet" href="/static/css/artist.css?v={{ asset_v }}">
 <link rel="stylesheet" href="/static/css/playlist.css?v={{ asset_v }}">
 <link rel="stylesheet" href="/static/css/explore.css?v={{ asset_v }}">
@@ -58,6 +59,7 @@
 <div id="top-progress-bar" class="top-progress-bar"></div>
 <script>
   window.APP_VERSION = "{{ asset_v }}";
+  window.OPEN_JAM_ON_LOAD = {{ ((jam_guest|default(false)) or request.args.get("jam") == "1")|tojson }};
   window.JAM_GUEST = {% if jam_guest %}true{% else %}false{% endif %};
   window.REMOTE_USERNAME = "{{ remote_username }}";
   window.IS_AUTHENTICATED = {% if is_authenticated %}true{% else %}false{% endif %};
@@ -147,7 +149,6 @@
           </div>
           {% if account_available %}<a class="jam-owner-only profile-menu-link" href="/account">Your account</a>{% endif %}
           {% endif %}
-          {% if jam_guest %}<button id="logout" type="button">Leave Jam</button>{% endif %}
         </div>
       </div>
       <button class="hamburger-btn" id="hamburger-btn" title="Menu" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar">
@@ -209,6 +210,15 @@
           <path d="M9 4v14"/>
         </svg>
         <span class="nav-label">Library</span>
+      </button>
+      <button type="button" class="sidebar-nav-btn needs-login" id="sidebar-jam-btn" title="Jam" aria-label="Jam" aria-haspopup="dialog" hidden>
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+          <circle cx="9" cy="7" r="4"/>
+          <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+        </svg>
+        <span class="nav-label">Jam</span>
       </button>
     </div>
     <div class="sidebar-section">
@@ -345,10 +355,14 @@
     <!-- RIGHT: Secondary Controls -->
     <div class="player-right">
       <div class="vol">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" data-volume-level="medium">
           <path d="M3 9v6h4l5 5V4L7 9H3z"/>
-          <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z" opacity=".6"/>
-          <path d="M19 12c0-3.04-1.73-5.66-4.26-6.96v1.87C16.74 8.14 18 9.93 18 12s-1.26 3.86-3.26 5.1v1.87C17.27 17.66 19 15.04 19 12z" opacity=".35"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+            <path data-volume-wave="low" d="M15 9.5a4 4 0 0 1 0 5"/>
+            <path data-volume-wave="medium" d="M17 7a7 7 0 0 1 0 10"/>
+            <path data-volume-wave="high" d="M19 4.5a10 10 0 0 1 0 15"/>
+            <path data-volume-wave="muted" d="m15 9 6 6m0-6-6 6"/>
+          </g>
         </svg>
         <input type="range" id="volume" min="0" max="100" value="50">
       </div>
@@ -358,20 +372,23 @@
 
       <div class="np-more-wrap">
         <button class="np-more-btn ghost-btn" id="np-more-btn" title="More options" aria-label="More options" aria-expanded="false">
-          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
         </button>
         <div class="np-more-menu" id="np-more-menu" role="menu">
           <button role="menuitem" id="np-menu-playlist" class="result-menu-option">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg><span>Save to playlist</span>
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14,10H3v2h11V10z M14,6H3v2h11V6z M18,14v-4h-2v4h-4v2h4v4h2v-4h4v-2H18z M3,16h7v-2H3V16z"/></svg><span>Save to playlist</span>
           </button>
           <button role="menuitem" id="np-menu-album" class="result-menu-option">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg><span>Go to album</span>
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 14.5c-2.49 0-4.5-2.01-4.5-4.5S9.51 7.5 12 7.5s4.5 2.01 4.5 4.5-2.01 4.5-4.5 4.5zm0-5.5c-.55 0-1 .45-1 1s.45 1 1 1 1-.45 1-1-.45-1-1-1z"/></svg><span>Go to album</span>
           </button>
           <button role="menuitem" id="np-menu-artist" class="result-menu-option">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg><span>Go to artist</span>
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg><span>Go to artist</span>
           </button>
           <button role="menuitem" id="np-menu-radio" class="result-menu-option">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.93 19.07A10 10 0 1 1 19.07 4.93 10 10 0 0 1 4.93 19.07z"/><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="M2 12h2"/><path d="M20 12h2"/></svg> Play Radio
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12c0 1.1.89 2 2 2h16c1.11 0 2-.9 2-2V8c0-1.11-.89-2-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg> Play Radio
+          </button>
+          <button type="button" role="menuitem" id="np-menu-share" class="result-menu-option">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92 1.61 0 2.92-1.31 2.92-2.92s-1.31-2.92-2.92-2.92z"/></svg><span>Share</span>
           </button>
         </div>
       </div>
@@ -591,11 +608,15 @@
           </button>
         </div>
         <div class="mobile-np-volume-row" role="group" aria-label="Volume control">
-          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M3 9v6h4l5 5V4L7 9H3z"></path>
-            <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z" opacity=".72"></path>
-            <path d="M19 12c0-3.04-1.73-5.66-4.26-6.96v1.87C16.74 8.14 18 9.93 18 12s-1.26 3.86-3.26 5.1v1.87C17.27 17.66 19 15.04 19 12z" opacity=".45"></path>
-          </svg>
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" data-volume-level="medium">
+          <path d="M3 9v6h4l5 5V4L7 9H3z"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+            <path data-volume-wave="low" d="M15 9.5a4 4 0 0 1 0 5"/>
+            <path data-volume-wave="medium" d="M17 7a7 7 0 0 1 0 10"/>
+            <path data-volume-wave="high" d="M19 4.5a10 10 0 0 1 0 15"/>
+            <path data-volume-wave="muted" d="m15 9 6 6m0-6-6 6"/>
+          </g>
+        </svg>
           <input type="range" id="mobile-np-volume" min="0" max="100" value="50" aria-label="Volume level">
         </div>
       </div>
@@ -871,21 +892,23 @@
   </div>
 </div>
 
-<!-- Jam modal (owner): start a jam, share the link, end it -->
-<div class="history-modal-overlay" id="jam-modal-overlay">
-  <div class="history-modal" id="jam-modal" role="dialog" aria-labelledby="jam-modal-title" tabindex="-1">
+<!-- Jam controls live inside the web player. -->
+<dialog id="jam-modal" aria-labelledby="jam-modal-title">
     <div class="history-modal-header">
-      <h3 id="jam-modal-title">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
-          <circle cx="9" cy="7" r="4"/>
-          <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
-          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
-        </svg>
-        Jam
-      </h3>
+      <div class="jam-heading">
+        <h3 id="jam-modal-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          Jam
+        </h3>
+        <p id="jam-session-people" class="jam-desc" hidden>Connecting to Jam…</p>
+      </div>
       <div class="history-modal-header-actions">
-        <button class="history-modal-close" id="jam-modal-close" title="Close" aria-label="Close jam">
+        <button class="history-modal-close" id="jam-modal-close" type="button" title="Close" aria-label="Close Jam">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <line x1="18" y1="6" x2="6" y2="18"/>
             <line x1="6" y1="6" x2="18" y2="18"/>
@@ -896,33 +919,18 @@
     <div class="jam-body">
       <div id="jam-inactive">
         <p class="jam-desc">
-          Start a Jam to share playback and one queue. Choose connected audio outputs
-          and manage participants. Likes and playlist saves stay in each person’s account.
+          Listen together with a shared queue. Invite people and choose where the music plays.
         </p>
-        <button class="jam-btn jam-btn-primary jam-btn-full" id="jam-start-btn">Start a Jam</button>
+        <button type="button" class="btn-accent" id="jam-start-btn">Start a Jam</button>
       </div>
       <div id="jam-active" hidden>
-        <p class="jam-desc">
-          Share this invite, or open Jam management to choose outputs and participants:
-        </p>
-        <div class="jam-link-row">
-          <input type="text" id="jam-link" readonly class="jam-link-input">
-          <button class="jam-btn jam-btn-primary" id="jam-copy-btn">Copy</button>
+        {% include 'jam_controls.html' %}
+        <div class="jam-footer">
+          <button type="button" class="jam-btn jam-btn-danger" id="jam-end-btn">End Jam</button>
         </div>
-        <div class="jam-btn-row">
-          <button class="jam-btn jam-btn-primary" id="jam-share-btn">Share</button>
-          <button class="jam-btn jam-btn-secondary" id="jam-qr-btn">Show QR</button>
-        </div>
-        <button class="jam-btn jam-btn-secondary jam-btn-full" id="jam-refresh-btn">Refresh Link</button>
-        <div class="jam-qr-panel" id="jam-qr-panel" hidden>
-          <img class="jam-qr-img" id="jam-qr-img" alt="Jam QR code">
-        </div>
-        <a class="jam-btn jam-btn-primary jam-btn-full" href="/jam-room/" style="display:block;text-align:center;text-decoration:none;margin:12px 0">Manage Jam</a>
-        <button class="jam-btn jam-btn-danger jam-btn-full" id="jam-end-btn">End Jam</button>
       </div>
     </div>
-  </div>
-</div>
+</dialog>
 
 <!-- Jam-ended overlay (guest): shown the moment the host revokes access -->
 <div id="jam-ended-overlay">
@@ -954,6 +962,7 @@
 <script src="/static/js/device.js?v={{ asset_v }}"></script>
 <script src="/static/js/device-connect.js?v={{ asset_v }}"></script>
 <script src="/static/js/browser-player.js?v={{ asset_v }}"></script>
+<script src="/static/js/jam-player.js?v={{ asset_v }}"></script>
 <script src="/static/js/alexa-readonly.js?v={{ asset_v }}"></script>
 <script src="/static/js/sse.js?v={{ asset_v }}"></script>
 <script src="/static/js/player.js?v={{ asset_v }}"></script>

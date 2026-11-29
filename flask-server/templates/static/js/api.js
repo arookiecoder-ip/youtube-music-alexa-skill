@@ -113,7 +113,8 @@
   let _progressTimeout = null;
 
   function _backgroundPlaybackRequest(url) {
-    return /\/(?:alexa\/(?:status|now_playing|command|jam\/status|volume|seek)|api\/app\/(?:devices|output|queue|sleep-timer))(?:[/?]|$)/.test(url);
+    return /^\/api\/jam\/(?:presence|state)(?:[/?]|$)/.test(url) ||
+      /\/(?:alexa\/(?:status|now_playing|command|jam\/status|volume|seek)|api\/app\/(?:devices|output|queue|sleep-timer))(?:[/?]|$)/.test(url);
   }
 
   function _showProgress(url) {

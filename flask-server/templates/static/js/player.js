@@ -1075,7 +1075,7 @@ const progress = window.progress = (function () {
     syncProcessingVisuals();
     syncLoop();
     paint();
-    const serial = deviceEl.value;
+    const serial = window.jamPlaybackState?.active ? 'jam' : deviceEl.value;
     if (!serial) {
       seekPending = false;
       clearTimeout(seekPendingTimer);
@@ -1981,6 +1981,29 @@ document.getElementById('shuffle-btn').addEventListener('click', async (e) => {
       else if (window.navigateTo) window.navigateTo('#artist/' + encodeURIComponent(artistId));
     });
     close();
+  });
+  const npMenuShare = document.getElementById('np-menu-share');
+  npMenuShare?.addEventListener('click', async () => {
+    const track = state._currentTrack;
+    const videoId = track?.video_id;
+    close();
+    if (!videoId) return;
+
+    const url = 'https://music.youtube.com/watch?v=' + encodeURIComponent(videoId);
+    if (navigator.share) {
+      try {
+        await navigator.share({title: track.title || 'Music Box', url});
+        return;
+      } catch (error) {
+        if (error.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      window.toast?.('Song link copied', 'ok');
+    } catch (_) {
+      window.toast?.('Could not copy the song link', 'error');
+    }
   });
   const npMenuRadio = document.getElementById('np-menu-radio');
   if (npMenuRadio) npMenuRadio.addEventListener('click', (e) => {

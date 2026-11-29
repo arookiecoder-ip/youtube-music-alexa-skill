@@ -175,8 +175,16 @@
   }
   .vol svg { flex: none; color: var(--muted); }
 
+  [data-volume-wave] { display: none; }
+  [data-volume-level="muted"] [data-volume-wave="muted"],
+  [data-volume-level="low"] [data-volume-wave="low"],
+  [data-volume-level="medium"] :is([data-volume-wave="low"], [data-volume-wave="medium"]),
+  [data-volume-level="high"] :not([data-volume-wave="muted"])[data-volume-wave] {
+    display: inline;
+  }
+
   /* Scooped volume slider — desktop bar (#volume) and mobile now-playing
-     row (#mobile-np-volume). Adapted from the "Cutout Gradient Track Range
+     row (#mobile-np-volume), plus Jam audio outputs. Adapted from the "Cutout Gradient Track Range
      Slider" pen: the thumb is a hollow ring that sits in a circular cutout
      of the track, the filled segment uses the theme accent, and the empty
      segment uses --track-c. The fill point is driven by --val (0-100,
@@ -184,7 +192,8 @@
      the gradient layers collapse to zero width and a plain solid track +
      white thumb remain as the fallback. */
   #volume,
-  #mobile-np-volume {
+  #mobile-np-volume,
+  .jam-volume-input {
     --js: 0;
     --not-js: calc(1 - var(--js));
     --thumb-d: 16px;               /* thumb diameter */
@@ -207,17 +216,20 @@
     cursor: pointer;
   }
   html.js #volume,
-  html.js #mobile-np-volume { --js: 1; }
+  html.js #mobile-np-volume,
+  .jam-volume-input { --js: 1; }
   /* The slider is drawn from scratch, so the UA ring is suppressed above. A
-     keyboard user still needs to see which of the two sliders is active. */
+     keyboard user still needs to see which slider is active. */
   #volume:focus-visible,
-  #mobile-np-volume:focus-visible {
+  #mobile-np-volume:focus-visible,
+  .jam-volume-input:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 6px;
   }
 
   #volume::-webkit-slider-runnable-track,
-  #mobile-np-volume::-webkit-slider-runnable-track {
+  #mobile-np-volume::-webkit-slider-runnable-track,
+  .jam-volume-input::-webkit-slider-runnable-track {
     -webkit-appearance: none;
     height: var(--track-h);
     border-radius: 0;
@@ -234,7 +246,8 @@
       rgba(58, 48, 43, var(--not-js));
   }
   #volume::-webkit-slider-thumb,
-  #mobile-np-volume::-webkit-slider-thumb {
+  #mobile-np-volume::-webkit-slider-thumb,
+  .jam-volume-input::-webkit-slider-thumb {
     -webkit-appearance: none;
     box-sizing: border-box;
     width: var(--thumb-d);
@@ -245,7 +258,8 @@
     margin-top: calc(var(--track-h) / 2 - var(--thumb-r));
   }
   #volume::-moz-range-track,
-  #mobile-np-volume::-moz-range-track {
+  #mobile-np-volume::-moz-range-track,
+  .jam-volume-input::-moz-range-track {
     height: var(--track-h);
     border: none;
     border-radius: 0;
@@ -259,7 +273,8 @@
       rgba(58, 48, 43, var(--not-js));
   }
   #volume::-moz-range-thumb,
-  #mobile-np-volume::-moz-range-thumb {
+  #mobile-np-volume::-moz-range-thumb,
+  .jam-volume-input::-moz-range-thumb {
     box-sizing: border-box;
     width: var(--thumb-d);
     height: var(--thumb-d);

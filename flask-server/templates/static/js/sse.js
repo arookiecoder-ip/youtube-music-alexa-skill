@@ -47,7 +47,9 @@
   function handleNpUpdate(np) {
     const localMedia = arguments[1] === true;
     if (!np) return;
-    if (window.browserPlayback && window.browserPlayback.mediaState) {
+    const jam = np.jam_playback === true;
+    if (window.jamPlaybackState?.active && !jam) return;
+    if (!jam && window.browserPlayback && window.browserPlayback.mediaState) {
       const media = window.browserPlayback.mediaState(np);
       if (media) np = Object.assign({}, np, media);
     }
@@ -64,24 +66,24 @@
       }
       return;
     }
-    if (!localMedia && window.playbackStore && !window.playbackStore.accept(np)) return;
-    if (window.observeSharedOutput && window.observeSharedOutput(np) === false) return;
-    window.updateAlexaControlState?.(np);
+    if (!jam && !localMedia && window.playbackStore && !window.playbackStore.accept(np)) return;
+    if (!jam && window.observeSharedOutput && window.observeSharedOutput(np) === false) return;
+    window.updateAlexaControlState?.(jam ? {playback_output: 'jam'} : np);
     _lastProcessing = np.playback_processing === true;
-    if (np.queue_version !== undefined && np.queue !== undefined) _queueVersion = np.queue_version;
+    if (!jam && np.queue_version !== undefined && np.queue !== undefined) _queueVersion = np.queue_version;
     // The server agrees with local intent (or intent has expired): stop
     // outranking it, so a later genuine track change — the queue advancing on
     // its own, a voice command — is applied immediately.
     if (window.settlePlayIntent && npVideoId) window.settlePlayIntent(npVideoId);
-    if (window._cacheNowPlaying) window._cacheNowPlaying(np);
+    if (!jam && window._cacheNowPlaying) window._cacheNowPlaying(np);
     // Broadcast to other tabs via PWA BroadcastChannel
-    if (window.broadcastNpUpdate && np && np.title) window.broadcastNpUpdate(np);
+    if (!jam && window.broadcastNpUpdate && np && np.title) window.broadcastNpUpdate(np);
     if (window.checkLikedVersion) window.checkLikedVersion(np);
     if (!window.JAM_GUEST && npVideoId && npVideoId !== _lastHistoryVideoId) {
       _lastHistoryVideoId = npVideoId;
       if (window.loadHistory) setTimeout(window.loadHistory, 1500);
     }
-    if ((np.playback_output !== 'phone' || (window.mobileOutputSelected && window.mobileOutputSelected(np))) && np.playing && window.selectedDeviceOnline && !window.selectedDeviceOnline()) {
+    if (!jam && (np.playback_output !== 'phone' || (window.mobileOutputSelected && window.mobileOutputSelected(np))) && np.playing && window.selectedDeviceOnline && !window.selectedDeviceOnline()) {
       np = Object.assign({}, np, { playing: false });
     }
     if (np.volume !== undefined && np.volume !== null && window.syncVolume) window.syncVolume(np.volume);
@@ -112,7 +114,7 @@
     }
     // A switch briefly reports the stopped source / preparing destination.
     // Keep its previous play icon without treating preparation as confirmation.
-    const preserveHandoff = !!(window.preserveHandoffPlayback && window.preserveHandoffPlayback(np));
+    const preserveHandoff = !jam && !!(window.preserveHandoffPlayback && window.preserveHandoffPlayback(np));
     // A paused track still has a title — keep showing it. Only a missing
     // title means there is genuinely nothing to display.
     if (np.title) {
@@ -200,7 +202,7 @@
             }
             refreshQueueModalIfOpen();
             // Broadcast queue update to other tabs via PWA BroadcastChannel
-            if (window.broadcastQueueUpdate) window.broadcastQueueUpdate(_rafQueuedData, _rafQueuedIndex);
+            if (!jam && window.broadcastQueueUpdate) window.broadcastQueueUpdate(_rafQueuedData, _rafQueuedIndex);
           } else if (window.updateQueueActive) {
             window.updateQueueActive(_rafQueuedIndex);
             // Same queue, only the active index moved (natural advance). Keep
@@ -301,6 +303,7 @@
   }
 
   async function pollNowPlaying() {
+    if (window.jamPlaybackState?.active) return;
     const serial = deviceEl.value;
     if (!serial) return;
     if (_pollNowPlayingInFlight) {

@@ -1694,6 +1694,9 @@ def require_api_key():
             if not (request.content_type or '').startswith('application/json'):
                 return jsonify({'error': 'unauthorized'}), 401
         return None
+    # Let a revoked participant read the terminal state so its player can stop.
+    if path == '/api/jam/state' and request.method == 'GET' and session.get('jam'):
+        return None
     # Jam guests: a valid guest cookie authorizes only the play/search/read
     # subset in _jam_request_allowed. Same JSON-body CSRF rule as above.
     # Checked after _logged_in() so the owner opening their own jam link
@@ -7872,17 +7875,12 @@ def _no_store(resp):
 @app.route("/remote/", methods=["GET"])
 def remote_page():
     if _jam_guest():
-        return redirect('/jam-room/')
+        return _render_root_shell()
     # The canonical URL is now the bare domain; keep /remote/ alive for old
     # bookmarks and installed PWAs but bounce them to the clean URL. The
     # key-in-URL scheme still serves here directly (see root()).
     if _remote_login_enabled():
         return redirect(_safe_spa_target(request.args.get('next')))
-    if _jam_guest() and not _valid_key_supplied():
-        return _no_store(app.make_response(render_template(
-            'remote.html', asset_v=_STATIC_VERSION,
-            jam_guest=True, remote_username='Jam guest',
-            is_authenticated=False)))
     mu_user = _mu_web_identity()
     is_auth = _ytmusic_is_authenticated()
     return _no_store(app.make_response(render_template(
@@ -7932,20 +7930,78 @@ def jam_start():
     return jsonify({'ok': True, 'active': True, 'url': _jam_url(token)})
 
 
+def _restore_jam_playback(token, playback, browser_id):
+    """Install the final Jam queue under the account's playback lock."""
+    output = _playback_output.snapshot()
+    queue = playback['queue']
+    index = playback['queue_index']
+    track = queue[index] if 0 <= index < len(queue) else {}
+    keep_echo = (bool(track) and output['playback_output'] == 'alexa'
+                 and _now_playing.get('_jam_driver_room') == token
+                 and _now_playing.get('_jam_driver_entry') == track.get('entry_id')
+                 and _now_playing.get('video_id') == track['video_id'])
+    _now_playing['_jam_keep_playing_room'] = token
+    if _now_playing.get('_jam_driver_room') == token:
+        _now_playing.pop('_jam_driver_room', None)
+    if keep_echo:
+        # The Echo already has the right track and cursor. Keep its stream
+        # and in-flight confirmation while installing the final queue order.
+        _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True)
+        return
+
+    online = {device['id'] for device in _mobile_devices.list()}
+    targets = playback.get('targets', {})
+    selected = {device for device in playback['selected'] if not targets.get(device, '').startswith('alexa:')}
+    browser_selected = (isinstance(browser_id, str) and browser_id.startswith('browser-')
+                        and browser_id in online and browser_id in selected)
+    owner = output['output_owner'] if output['playback_output'] == 'phone' else ''
+    if not owner and browser_selected and not _now_playing.get('playing'):
+        owner = browser_id
+    playing = False
+    if owner in online and not output['handoff_pending']:
+        try:
+            # The new token rejects old queue reports and makes the existing
+            # renderer hydrate the final Jam queue via normal handoff polling.
+            _playback_output.select_idle_phone(owner, output['output_token'])
+            playing = bool(track and playback['playing'] and owner in selected)
+        except OutputConflict:
+            pass
+
+    _now_playing.pop('_playback_error_event', None)
+    _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True,
+        video_id=track.get('video_id', ''), title=track.get('title', ''),
+        artist=track.get('artist', ''), artists=track.get('artists', []),
+        thumbnail=track.get('thumbnail', ''), duration_ms=track.get('duration_ms', 0),
+        playing=playing, playback_confirmed=not playing, playback_processing=playing,
+        playback_instance=None, playback_error=None, updated_at=time.time(),
+        playback_revision=int(_now_playing.get('playback_revision', 0)) + 1)
+    _reset_progress(playback['position_ms'])
+    _bump_playback_generation()
+
+
 @app.route("/alexa/jam/stop/", methods=["POST"])
 def jam_stop():
-    """Revoke the jam. Every guest's next request 401s and their SSE stream
-    closes on its next tick — revocation is effectively immediate."""
+    """Revoke the invite and hand the final playback state back to the host."""
     if _jam_membership():
         return jsonify(error='Only the host can end this Jam.'), 403
     token = _jam_active_token(_jam_identity_id())
     if token:
+        body = request.get_json(silent=True)
+        browser_id = body.get('device_id') if isinstance(body, dict) else None
         with _np_lock:
-            _now_playing['_jam_keep_playing_room'] = token
-            if _now_playing.get('_jam_driver_room') == token:
-                _now_playing.pop('_jam_driver_room', None)
-    _jam_close_all(_jam_identity_id())
-    return jsonify({'ok': True, 'active': False, 'keep_playing': True})
+            try:
+                playback = _jam_rooms.transact(token, close=True)
+            except PermissionError:
+                return jsonify(ok=True, active=False, keep_playing=True)
+            except JamConflict:
+                # An old invite can exist without a playback record.
+                _jam_purge_token(token)
+                return jsonify(ok=True, active=False, keep_playing=True)
+            _restore_jam_playback(token, playback, browser_id)
+        _jam_cache().pop(token, None)
+        _jam_prune_records()
+        _notify_sse()
+    return jsonify(ok=True, active=False, keep_playing=True)
 
 
 @app.route("/alexa/jam/status/", methods=["GET"])
@@ -8170,7 +8226,7 @@ def jam_room_page():
     token, member = _jam_access_token()
     if not token:
         return _no_store(app.make_response((_JAM_ENDED_HTML, 410)))
-    return _no_store(app.make_response(render_template('jam_room.html', signed_in=_logged_in(), invite_path='/jam-invite/' + token)))
+    return _no_store(redirect('/?jam=1'))
 
 
 @app.route('/api/jam/audio/<video_id>', methods=['GET', 'HEAD'])
@@ -14133,7 +14189,10 @@ def _render_root_shell():
             remote_username=(mu_user or {}).get('username') or REMOTE_USER,
             is_authenticated=is_auth)))
     if _jam_guest():
-        return redirect('/jam-room/')
+        return _no_store(app.make_response(render_template(
+            'remote.html', asset_v=_STATIC_VERSION,
+            jam_guest=True, remote_username='Jam guest', is_authenticated=False,
+            jam_invite_path='/jam-invite/' + session['jam'])))
     # Keep the stale marker long enough to render an explicit terminal Jam
     # page. Clearing it first used to make a guest refresh land on /login/.
     if session.get('jam'):

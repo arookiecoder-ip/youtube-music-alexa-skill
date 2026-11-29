@@ -89,7 +89,24 @@
   .device-section-inline[hidden] { display: none !important; }
   .device-section-inline .custom-select {
     flex: none;
-    width: 140px;
+    width: 168px;
+  }
+  #device-trigger .cs-device-icon,
+  #device-menu .cs-device-icon {
+    width: 17px;
+    height: 17px;
+    flex: none;
+    margin-inline-end: 8px;
+  }
+  #device-menu .cs-device-name {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #device-menu .cs-dot {
+    margin-inline: 8px 0;
   }
   .device-section-inline .custom-select-trigger {
     padding: 0 var(--space-3);
@@ -509,13 +526,11 @@
   .modal-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Owner-side live jam indicator */
-#jam-btn.jam-live,
 #sidebar-jam-btn.jam-live {
   color: var(--ok) !important;
   border-color: var(--ok) !important;
 }
 
-#jam-btn.jam-live svg,
 #sidebar-jam-btn.jam-live svg {
   color: var(--ok);
 }

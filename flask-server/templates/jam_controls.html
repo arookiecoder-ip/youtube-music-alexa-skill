@@ -1,0 +1,96 @@
+<div id="jam-session">
+  <p id="jam-session-error" class="jam-message" role="alert" hidden></p>
+  <p id="jam-session-notice" class="jam-message" role="status" hidden></p>
+  <div class="jam-management">
+    <div class="jam-group">
+      <section class="jam-section" aria-labelledby="jam-invite-title">
+        <div class="jam-invite-heading">
+          <h4 id="jam-invite-title">Invite people</h4>
+          <div class="jam-invite-tools">
+            <button type="button" class="jam-btn jam-icon-btn" id="jam-share-btn" aria-label="Share invite link" title="Share invite link">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                <path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>
+              </svg>
+            </button>
+            <button type="button" class="jam-btn jam-icon-btn" id="jam-refresh-btn" aria-label="Refresh invite link" title="Refresh invite link" aria-controls="jam-refresh-dialog" aria-haspopup="dialog">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 3v6h-6M3 21v-6h6M3.6 9a8.7 8.7 0 0 1 14.7-4L21 9M3 15l2.7 4a8.7 8.7 0 0 0 14.7-4"/>
+              </svg>
+            </button>
+            <button type="button" class="jam-btn jam-icon-btn" id="jam-qr-btn" aria-label="Show QR code" title="Show QR code" aria-controls="jam-qr-dialog" aria-haspopup="dialog">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/>
+                <path d="M15 15h2v2h-2v4M21 15v2m-4 4h4v-1M12 3v2m0 7h3v-1m-3 7v3M3 12h2m4 0h1m9 0h2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="jam-link-row">
+          <input type="text" id="jam-link" aria-label="Invite link" readonly>
+          <button type="button" id="jam-copy-btn" aria-label="Copy link" title="Copy link">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="8" y="8" width="12" height="12" rx="2"/>
+              <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>
+            </svg>
+          </button>
+        </div>
+      </section>
+      <section class="jam-section" aria-labelledby="jam-participants-title">
+        <h4 id="jam-participants-title">Participants</h4>
+        <div id="jam-session-members"></div>
+      </section>
+    </div>
+    <section class="jam-section jam-outputs-panel" id="jam-session-host" aria-labelledby="jam-session-output-title" hidden>
+      <h4 id="jam-session-output-title">Audio outputs</h4>
+      <label class="jam-mode" hidden>
+        <span>Play on multiple outputs</span>
+        <input type="checkbox" id="jam-session-multiple">
+      </label>
+      <div id="jam-session-outputs" hidden></div>
+      <div id="jam-session-volumes"></div>
+    </section>
+  </div>
+  <dialog id="jam-end-dialog" aria-labelledby="jam-end-title" aria-describedby="jam-end-description">
+    <div class="history-modal-header">
+      <h3 id="jam-end-title">End Jam?</h3>
+    </div>
+    <div class="jam-confirm-content">
+      <p class="jam-desc" id="jam-end-description">Everyone will be disconnected from this Jam.</p>
+      <form class="jam-confirm-actions" method="dialog">
+        <button type="submit" class="jam-btn" value="cancel" autofocus>Cancel</button>
+        <button type="submit" class="jam-btn jam-btn-danger" id="jam-confirm-end-btn" value="end">End Jam</button>
+      </form>
+    </div>
+  </dialog>
+  <dialog id="jam-refresh-dialog" aria-labelledby="jam-refresh-title" aria-describedby="jam-refresh-description">
+    <div class="history-modal-header">
+      <h3 id="jam-refresh-title">Replace invite link?</h3>
+    </div>
+    <div class="jam-confirm-content">
+      <p class="jam-desc" id="jam-refresh-description">The current link and QR code will stop working. Anyone who wants to rejoin will need the new invite.</p>
+      <form class="jam-confirm-actions" method="dialog">
+        <button type="submit" class="jam-btn" value="cancel" autofocus>Cancel</button>
+        <button type="submit" class="btn-accent" value="replace">Replace link</button>
+      </form>
+    </div>
+  </dialog>
+  <dialog id="jam-qr-dialog" aria-labelledby="jam-qr-title">
+    <div class="history-modal-header">
+      <h3 id="jam-qr-title">Jam invite QR code</h3>
+      <form method="dialog">
+        <button type="submit" class="history-modal-close" aria-label="Close QR code" autofocus>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="m6 6 12 12M18 6 6 18"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="jam-qr-content">
+      <p class="jam-desc">Scan to join this Jam.</p>
+      <p class="jam-desc" id="jam-qr-status" role="status" hidden></p>
+      <img class="jam-qr-img" id="jam-qr-img" alt="Jam invite QR code" hidden>
+    </div>
+  </dialog>
+  <audio id="jam-session-audio" preload="auto"></audio>
+</div>

@@ -14,6 +14,13 @@ const deviceEl = document.getElementById('device');
 const volumeEl = document.getElementById('volume');
 const mobileVolumeEl = document.getElementById('mobile-np-volume');
 const mobileVolumeValue = document.getElementById('mobile-np-volume-value');
+const volumeIcons = document.querySelectorAll('[data-volume-level]');
+
+function updateVolumeIcons(volume) {
+  const level = volume === 0 ? 'muted' : volume <= 33 ? 'low' : volume <= 66 ? 'medium' : 'high';
+  for (const icon of volumeIcons) icon.dataset.volumeLevel = level;
+}
+
 
 function isYoutubeLinkLike(value) {
   return /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com\/|youtu\.be\/)/i.test((value || '').trim());
@@ -38,6 +45,7 @@ function syncVolume(value, force) {
   // tight burst into a single repaint of whichever value arrives last.
   clearTimeout(_volumeRepaintTimer);
   _volumeRepaintTimer = setTimeout(() => {
+    updateVolumeIcons(Number(v));
     volumeEl.value = v;
     volumeEl.style.setProperty('--val', v);
     if (mobileVolumeEl) {
@@ -78,6 +86,7 @@ volumeEl.oninput = e => {
   state.volumeUserActive = true;
   state.volumeGraceUntil = Date.now() + state.VOLUME_GRACE_MS;
   volumeEl.style.setProperty('--val', e.target.value);
+  updateVolumeIcons(Number(e.target.value));
   clearTimeout(volTimer);
   // Several separate quick clicks/taps (not one continuous drag) each land
   // more than 220ms apart, so each one's timer fired independently and sent
@@ -96,6 +105,7 @@ volumeEl.oninput = e => {
       return;
     }
     const value = +e.target.value;
+    updateVolumeIcons(value);
     state.volumeGraceUntil = Date.now() + state.VOLUME_GRACE_MS;
     toast('Volume ' + e.target.value + '\u2026');
     api('/alexa/command/', { serial, action: 'volume', value })

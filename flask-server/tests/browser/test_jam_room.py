@@ -5,7 +5,7 @@ import threading
 import time
 import io
 import wave
-from flask import send_file
+from flask import redirect, render_template, request, send_file, session
 import unittest
 from werkzeug.serving import make_server
 from playwright.sync_api import sync_playwright, expect
@@ -16,6 +16,7 @@ class JamBrowserTests(unittest.TestCase):
     def setUp(self):
         self.case=route_tests.JamRouteTests('test_invitation_get_shows_consent_without_joining')
         self.case.setUp()
+        self.case.ns['redirect'] = redirect
         # Keep the fixture queue paused; audio providers are outside UI tests.
         self.case.rooms.transact('room','pause',{'command_id':'fixture-pause'})
         self.case.rooms.clock=time.time
@@ -26,6 +27,18 @@ class JamBrowserTests(unittest.TestCase):
         self.case.ns['_serve_youtube_stream']=lambda video:send_file(io.BytesIO(audio.getvalue()),mimetype='audio/wav',conditional=True,download_name='fixture.wav')
         revision=self.case.rooms.transact('room')['revision']
         self.case.rooms.transact('room','configure',{'command_id':'fixture-output','revision':revision,'mode':'single','selected':[]})
+        self.case.app.add_template_global(lambda asset: '/static/' + asset, 'asset_url')
+
+        @self.case.app.get('/')
+        def web_player():
+            guest = self.case.ns['_jam_guest']()
+            return render_template(
+                'remote.html', asset_v='jam-test', jam_guest=guest,
+                remote_username=request.headers.get('Test-User', 'Jam guest'),
+                jam_invite_path='/j/' + session.get('jam', 'room'),
+                is_authenticated=not guest, alexa_access_enabled=False,
+            )
+
         self.server=make_server('127.0.0.1',0,self.case.app,threaded=True)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
@@ -47,20 +60,19 @@ class JamBrowserTests(unittest.TestCase):
         self.case.join(self.case.alice,'alice','alice-phone')
         self.case.alice.post('/api/jam/presence/',json={'device_id':'alice-phone','name':'Alice phone'},headers={'Test-User':'alice'})
         self.page.goto(self.origin+'/jam-room/')
-        expect(self.page.locator('#host')).to_be_visible()
-        expect(self.page.locator('#outputs')).to_contain_text('Alice phone')
-        self.page.locator('#multiple').check()
-        expect(self.page.locator('#people')).to_contain_text('Multiple selected outputs')
-        self.page.locator('#outputs label').filter(has_text='Alice phone').locator('input').check()
-        self.page.wait_for_function("document.querySelector('#outputs label input').checked")
+        expect(self.page.locator('#jam-session-output-title')).to_be_visible()
+        expect(self.page.locator('#jam-session-outputs')).to_contain_text('Alice phone')
+        self.page.locator('#jam-session-multiple').check()
+        expect(self.page.locator('#jam-session-multiple')).to_be_checked()
+        alice = self.page.locator('#jam-session-outputs label').filter(has_text='Alice phone').locator('input')
+        with self.page.expect_response(lambda response: '/api/jam/control/' in response.url):
+            alice.check()
         state=self.case.rooms.transact('room')
         self.assertIn('alice-phone',state['selected'])
         self.page.screenshot(path=str(self.artifacts/'host-phone.png'),full_page=True)
         self.page.on('dialog',lambda dialog:dialog.accept())
-        self.page.locator('#participants-open').click()
-        expect(self.page.locator('#participants')).to_be_visible()
-        self.page.locator('#members').get_by_role('button',name='Remove').click()
-        expect(self.page.locator('#members')).not_to_contain_text('alice')
+        self.page.locator('#jam-session-members').get_by_role('button',name='Remove').click()
+        expect(self.page.locator('#jam-session-members')).not_to_contain_text('alice')
         self.assertEqual(self.case.rooms.transact('room')['selected'],[])
         self.assertFalse(self.errors,self.errors)
 
@@ -71,13 +83,12 @@ class JamBrowserTests(unittest.TestCase):
         page.goto(self.origin+'/j/room')
         expect(page.get_by_role('button',name='Join Jam')).to_be_visible()
         page.get_by_role('button',name='Join Jam').click()
-        expect(page).to_have_url(self.origin+'/jam-room/')
-        expect(page.locator('#host')).to_be_visible()
-        expect(page.locator('#end')).to_be_hidden()
-        expect(page.locator('#members button')).to_have_count(0)
-        expect(page.locator('#title')).to_have_text('First')
-        page.get_by_role('button',name='Like',exact=True).click()
-        expect(page.locator('#notice')).to_contain_text('Sign in')
+        expect(page.locator('#jam-modal')).to_be_visible()
+        self.assertNotIn('/jam-room/', page.url)
+        expect(page.locator('#jam-session-output-title')).to_be_hidden()
+        expect(page.locator('#jam-modal').get_by_role('heading', name='Participants')).to_be_visible()
+        page.get_by_role('button', name='Close Jam').click()
+        expect(page.locator('#np-title')).to_have_text('First')
         page.screenshot(path=str(self.artifacts/'guest-phone.png'),full_page=True)
         for width in (320,375,768):
             page.set_viewport_size({'width':width,'height':900})
@@ -90,37 +101,39 @@ class JamBrowserTests(unittest.TestCase):
         friend=member.new_page()
         friend.goto(self.origin+'/j/room')
         friend.get_by_role('button',name='Join Jam').click()
-        expect(friend.locator('#title')).to_have_text('First')
+        expect(friend.locator('#jam-modal')).to_be_visible()
+        friend.get_by_role('button', name='Close Jam').click()
+        expect(friend.locator('#np-title')).to_have_text('First')
         self.page.goto(self.origin+'/jam-room/')
-        revision=self.case.rooms.transact('room')['revision']
-        self.case.rooms.transact('room','configure',{'command_id':'clear-for-selection','revision':revision,'mode':'single','selected':[]})
-        self.page.locator('#refresh-devices').click()
-        expect(self.page.locator('#outputs input[type=checkbox]')).to_have_count(2)
-        self.page.locator('#multiple').check()
-        expect(self.page.locator('#people')).to_contain_text('Multiple selected outputs')
-        self.page.locator('#outputs input[type=checkbox]').nth(0).check()
-        self.page.wait_for_function("document.querySelectorAll('#outputs input[type=checkbox]:checked').length === 1")
-        self.page.locator('#outputs input[type=checkbox]').nth(1).check()
-        self.page.wait_for_function("document.querySelectorAll('#outputs input[type=checkbox]:checked').length === 2")
-        self.page.locator('#play').click()
-        self.page.wait_for_function("!document.querySelector('#audio').paused")
-        friend.wait_for_function("!document.querySelector('#audio').paused")
-        expect(friend.locator('#play')).to_have_text('Pause')
-        friend.locator('#play').click()
-        self.page.wait_for_function("document.querySelector('#audio').paused")
-        friend.wait_for_function("document.querySelector('#audio').paused")
-        expect(friend.locator('#seek')).to_be_enabled()
+        expect(self.page.locator('#jam-session-outputs input')).to_have_count(2)
+        self.page.locator('#jam-session-multiple').check()
+        expect(self.page.locator('#jam-session-multiple')).to_be_checked()
+        self.page.locator('#jam-session-outputs input').nth(0).check()
+        self.page.wait_for_function("document.querySelectorAll('#jam-session-outputs input:checked').length === 1")
+        self.page.locator('#jam-session-outputs input').nth(1).check()
+        self.page.wait_for_function("document.querySelectorAll('#jam-session-outputs input:checked').length === 2")
+        self.page.get_by_role('button', name='Close Jam').click()
+        self.page.set_viewport_size({'width': 1280, 'height': 850})
+        self.page.locator('#pp-btn').click()
+        self.page.wait_for_function("!document.querySelector('#jam-session-audio').paused")
+        friend.wait_for_function("!document.querySelector('#jam-session-audio').paused")
+        expect(friend.locator('#pp-btn')).to_have_attribute('title', 'Pause')
+        friend.locator('#pp-btn').click()
+        self.page.wait_for_function("document.querySelector('#jam-session-audio').paused")
+        friend.wait_for_function("document.querySelector('#jam-session-audio').paused")
+        expect(friend.locator('#progress-track')).to_be_visible()
         with friend.expect_response(lambda response: '/api/jam/control/' in response.url and response.request.post_data_json.get('action') == 'seek'):
-            friend.locator('#seek').evaluate("node=>{node.value='3000';node.dispatchEvent(new Event('change',{bubbles:true}));}")
+            friend.locator('#progress-track').press('ArrowRight')
         expected=self.case.rooms.transact('room')
-        self.assertEqual(expected['position_ms'],3000)
+        self.assertGreaterEqual(expected['position_ms'], 5000)
+        position = expected['position_ms'] / 1000
         try:
-            self.page.wait_for_function("Math.abs(document.querySelector('#audio').currentTime-3)<0.4",timeout=7000)
-            friend.wait_for_function("Math.abs(document.querySelector('#audio').currentTime-3)<0.4",timeout=7000)
+            self.page.wait_for_function("position => Math.abs(document.querySelector('#jam-session-audio').currentTime-position)<0.4",arg=position,timeout=7000)
+            friend.wait_for_function("position => Math.abs(document.querySelector('#jam-session-audio').currentTime-position)<0.4",arg=position,timeout=7000)
         except Exception:
             print('ROOM SEEK:',{key:expected[key] for key in ('position_ms','playing','seek_revision')},flush=True)
             for name,page in [('host',self.page),('member',friend)]:
-                print(name,page.evaluate("()=>{const a=document.querySelector('#audio');return {position:a.currentTime,duration:a.duration,ready:a.readyState,paused:a.paused,seekable:Array.from({length:a.seekable.length},(_,i)=>[a.seekable.start(i),a.seekable.end(i)]),error:a.error?.message,uiError:document.querySelector('#error').textContent};}"),flush=True)
+                print(name,page.evaluate("()=>{const a=document.querySelector('#jam-session-audio');return {position:a.currentTime,duration:a.duration,ready:a.readyState,paused:a.paused,seekable:Array.from({length:a.seekable.length},(_,i)=>[a.seekable.start(i),a.seekable.end(i)]),error:a.error?.message,uiError:document.querySelector('#jam-session-error').textContent};}"),flush=True)
                 page.screenshot(path=str(self.artifacts/(name+'-seek-failure.png')),full_page=True)
             raise
         member.close()
@@ -132,21 +145,18 @@ class JamBrowserTests(unittest.TestCase):
         revision=self.case.rooms.transact('room')['revision']
         self.case.rooms.transact('room','configure',{'command_id':'single-remote','revision':revision,'mode':'single','selected':['alice-phone']})
         self.page.goto(self.origin+'/jam-room/')
-        expect(self.page.locator('#volumes input[type=range]')).to_have_count(1)
-        expect(self.page.locator('#volumes input[type=range]')).to_have_attribute('aria-label','Volume: Alice phone')
+        expect(self.page.locator('#jam-session-volumes input[type=range]')).to_have_count(1)
+        expect(self.page.locator('#jam-session-volumes input[type=range]')).to_have_attribute('aria-label','Volume: Alice phone')
         self.assertFalse(self.errors,self.errors)
 
     def test_participants_are_dismissible_and_do_not_change_playback(self):
         self.page.goto(self.origin+'/jam-room/')
-        expect(self.page.locator('#participant-count')).to_contain_text('one shared queue')
-        expect(self.page.locator('#participants')).to_be_hidden()
+        expect(self.page.locator('#jam-session-people')).to_contain_text('1 person in the Jam')
         before=self.case.rooms.transact('room')
-        self.page.locator('#participants-open').click()
-        expect(self.page.locator('#participants')).to_be_visible()
-        expect(self.page.locator('#members')).not_to_contain_text('You · Host')
+        expect(self.page.locator('#jam-session-members')).to_contain_text('Host')
         self.page.screenshot(path=str(self.artifacts/'participants-phone.png'),full_page=True)
         self.page.keyboard.press('Escape')
-        expect(self.page.locator('#participants')).to_be_hidden()
+        expect(self.page.locator('#jam-modal')).to_be_hidden()
         after=self.case.rooms.transact('room')
         self.assertEqual(before['entry_id'],after['entry_id'])
         self.assertEqual(before['playing'],after['playing'])
@@ -154,7 +164,7 @@ class JamBrowserTests(unittest.TestCase):
 
     def test_management_and_queue_fit_phone_tablet_and_desktop(self):
         self.page.goto(self.origin+'/jam-room/')
-        expect(self.page.locator('#host')).to_be_visible()
+        expect(self.page.locator('#jam-session-output-title')).to_be_visible()
         for width in (320,390,768,1280):
             self.page.set_viewport_size({'width':width,'height':900})
             self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'),f'Horizontal overflow at {width}')

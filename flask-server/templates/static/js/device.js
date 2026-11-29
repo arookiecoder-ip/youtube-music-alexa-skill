@@ -49,6 +49,7 @@
   }
 
   function selectedSerial() {
+    if (window.jamPlaybackState?.active) return 'jam';
     if (!deviceEl.value) { toast('Pick a device first.', 'error'); return null; }
     return deviceEl.value;
   }
@@ -56,6 +57,21 @@
   function selectedDeviceOnline() {
     const opt = deviceEl.selectedOptions && deviceEl.selectedOptions[0];
     return !opt || opt.dataset.online !== '0';
+  }
+
+  const deviceIcons = {
+    alexa: '<rect x="5" y="5" width="14" height="14" rx="4"/><path d="M10 15h4"/><circle cx="12" cy="10" r="1" fill="currentColor" stroke="none"/>',
+    browser: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M3 9h18m-12 12h6m-3-4v4"/>',
+    mobile: '<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 17h2"/>',
+  };
+
+  function deviceIcon(value) {
+    if (!value || value === 'jam') return '';
+    const kind = value.startsWith('mobile:browser-') ? 'browser' :
+      value.startsWith('mobile:') ? 'mobile' : 'alexa';
+    return '<svg class="cs-device-icon" data-device-kind="' + kind +
+      '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">' +
+      deviceIcons[kind] + '</svg>';
   }
 
   function syncCustomDropdown() {
@@ -73,9 +89,10 @@
       item.setAttribute('role', 'option');
       item.dataset.value = opt.value;
       item.classList.toggle('logged-out', opt.dataset.loggedOut === '1');
-      const isOnline = opt.dataset.online !== '0';
-      item.innerHTML = (opt.value ? '<span class="cs-dot ' + (isOnline ? 'online' : 'offline') + '"></span>' : '') +
-        window.escHtml(opt.textContent);
+      const isOffline = opt.dataset.online === '0';
+      item.innerHTML = deviceIcon(opt.value) + '<span class="cs-device-name">' +
+        window.escHtml(opt.textContent) + '</span>' +
+        (opt.value && isOffline ? '<span class="cs-dot offline"></span>' : '');
       item.addEventListener('click', () => {
         if (opt.dataset.loggedOut === '1') { toast('Sign in to Amazon to control Alexa.', 'error'); return; }
         deviceEl.value = opt.value;
@@ -84,14 +101,6 @@
         updateTriggerLabel();
       });
       menu.appendChild(item);
-    }
-    if (!window.JAM_GUEST) {
-      const jamAction = document.createElement('button');
-      jamAction.type = 'button';
-      jamAction.className = 'custom-select-option';
-      jamAction.textContent = window.jamActive ? 'Manage Jam' : 'Start a Jam';
-      jamAction.addEventListener('click', () => { closeDropdown(); if (window.openJamModal) window.openJamModal(); });
-      menu.appendChild(jamAction);
     }
     if (triggerLabel) updateTriggerLabel();
   }
@@ -102,7 +111,11 @@
     if (!trigger || !menu) return;
     const triggerLabel = trigger.querySelector('span');
     const sel = deviceEl.selectedOptions[0];
-    if (triggerLabel) triggerLabel.textContent = sel ? sel.textContent : 'Select device';
+    if (triggerLabel) {
+      triggerLabel.textContent = sel ? sel.textContent : 'Select device';
+      trigger.querySelector('.cs-device-icon')?.remove();
+      if (sel?.value) triggerLabel.insertAdjacentHTML('beforebegin', deviceIcon(sel.value));
+    }
     for (const item of menu.children) {
       item.classList.toggle('selected', item.dataset.value === deviceEl.value);
     }
@@ -298,35 +311,8 @@
 
   async function initPage() {
     if (window.JAM_GUEST) {
-      try {
-        const data = await api('/api/jam/session/');
-        const s = data.status || {};
-        if (!s.configured) {
-          showJamEnded('Jam unavailable', 'The host\'s server is not fully configured.');
-          return;
-        }
-        if (!data.device_available || !data.serial) {
-          showJamEnded('Jam not ready',
-            'The host is not playing anywhere right now. Ask them to open Music Box in a browser or link an Alexa device.');
-          return;
-        }
-
-        showControls(true);
-        _applyDevices([{
-          serial: data.serial,
-          name: 'Jam device',
-          online: true
-        }], data.serial);
-
-        if (data.now_playing && window.handleNpUpdate) {
-          window.handleNpUpdate(data.now_playing);
-          if (!state()._paintedFromCache) requestAnimationFrame(playStartupReveal);
-        }
-        if (window.connectSSE) window.connectSSE();
-        if (window.refreshVolume) window.refreshVolume(true);
-      } catch (e) {
-        showJamEnded('This jam has ended', 'Ask the host for a new link to keep listening.');
-      }
+      showControls(true);
+      _applyDevices([{ serial: 'jam', name: 'Jam', online: true }], 'jam');
       return;
     }
 
@@ -535,37 +521,43 @@
   })();
 
   (function bindJamModal() {
-    if (window.JAM_GUEST) return;
-    const overlay = document.getElementById('jam-modal-overlay');
+    const dialog = document.getElementById('jam-modal');
     const inactiveEl = document.getElementById('jam-inactive');
     const activeEl = document.getElementById('jam-active');
+    const people = document.getElementById('jam-session-people');
     const linkEl = document.getElementById('jam-link');
     const startBtn = document.getElementById('jam-start-btn');
     const refreshBtn = document.getElementById('jam-refresh-btn');
-    const jamBtn = document.getElementById('jam-btn');
+    const refreshDialog = document.getElementById('jam-refresh-dialog');
+    const endDialog = document.getElementById('jam-end-dialog');
     const sidebarJamBtn = document.getElementById('sidebar-jam-btn');
     const shareBtn = document.getElementById('jam-share-btn');
     const qrBtn = document.getElementById('jam-qr-btn');
-    const qrPanel = document.getElementById('jam-qr-panel');
+    const qrDialog = document.getElementById('jam-qr-dialog');
+    const qrStatus = document.getElementById('jam-qr-status');
     const qrImg = document.getElementById('jam-qr-img');
-    if (!overlay || !inactiveEl || !activeEl || !linkEl) return;
+    if (!dialog || !inactiveEl || !activeEl || !linkEl) return;
     let jamQrObjectUrl = '';
+    let qrRequest;
 
     function resetJamQr() {
+      refreshDialog?.close();
+      qrDialog?.close();
+      qrRequest?.abort();
+      qrRequest = null;
       if (jamQrObjectUrl) URL.revokeObjectURL(jamQrObjectUrl);
       jamQrObjectUrl = '';
-      if (qrImg) qrImg.removeAttribute('src');
-      if (qrPanel) qrPanel.hidden = true;
-      if (qrBtn) qrBtn.textContent = 'Show QR';
+      if (qrImg) {
+        qrImg.removeAttribute('src');
+        qrImg.hidden = true;
+      }
     }
 
     function setJamLiveIndicator(active) {
-      window.jamActive = active;
-      [jamBtn, sidebarJamBtn].forEach((btn) => {
-        if (!btn) return;
-        btn.classList.toggle('jam-live', active);
-        btn.title = active ? 'Jam is live' : 'Jam';
-      });
+      if (!sidebarJamBtn) return;
+      sidebarJamBtn.classList.toggle('jam-live', active);
+      sidebarJamBtn.title = active ? 'Jam is live' : 'Jam';
+      sidebarJamBtn.setAttribute('aria-label', sidebarJamBtn.title);
     }
 
     function renderJam(stateValue) {
@@ -578,7 +570,17 @@
       }
       inactiveEl.hidden = active;
       activeEl.hidden = !active;
-      if (stateValue) setJamLiveIndicator(active);
+      if (people) people.hidden = !active;
+      if (!active) endDialog?.close();
+      if (stateValue) {
+        setJamLiveIndicator(active);
+        window.jamPlaybackState = stateValue;
+        window.syncJamPlayback?.(stateValue);
+        if (!active && window.JAM_GUEST) {
+          closeJamModal();
+          showJamEnded();
+        }
+      }
       if (active) {
         if (linkEl.value !== (stateValue.url || '')) resetJamQr();
         linkEl.value = stateValue.url || '';
@@ -588,39 +590,62 @@
       }
     }
 
-    async function openJamModal() {
-      overlay.classList.add('open');
-      renderJam(null);
+    function openJamModal() {
+      if (!dialog.open) dialog.showModal();
+    }
+    function closeJamModal() {
+      endDialog?.close();
+      refreshDialog?.close();
+      qrDialog?.close();
+      dialog.close();
+    }
+
+    async function loadJam() {
       try { renderJam(await api('/api/jam/state/')); }
       catch (e) { toast(e.message, 'error'); }
     }
-    function closeJamModal() { overlay.classList.remove('open'); }
 
-    if (jamBtn) jamBtn.addEventListener('click', openJamModal);
     if (sidebarJamBtn) sidebarJamBtn.addEventListener('click', () => {
       if (window._closeSidebar) window._closeSidebar();
       openJamModal();
     });
     const closeBtn = document.getElementById('jam-modal-close');
     if (closeBtn) closeBtn.addEventListener('click', closeJamModal);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) closeJamModal(); });
 
     if (startBtn) startBtn.addEventListener('click', async () => {
       startBtn.disabled = true;startBtn.setAttribute('aria-busy','true');
       const deviceId = window.browserPlayback ? window.browserPlayback.id : '';
-      try { renderJam(await api('/alexa/jam/start/', { device_id: deviceId })); location.assign('/jam-room/'); }
+      try {
+        const jam = await api('/alexa/jam/start/', { device_id: deviceId });
+        renderJam({ ...jam, host: true });
+      }
       catch (e) { toast(e.message, 'error'); }
       finally { startBtn.disabled = false;startBtn.removeAttribute('aria-busy'); }
     });
 
-    if (refreshBtn) refreshBtn.addEventListener('click', async () => {
-      if(!confirm('Replace the invitation? The previous link will stop working.'))return;
-      refreshBtn.disabled = true;
-      const deviceId = window.browserPlayback ? window.browserPlayback.id : '';
-      try { renderJam(await api('/alexa/jam/start/', { device_id: deviceId })); toast('Jam link refreshed - old link revoked', 'ok'); }
-      catch (e) { toast(e.message, 'error'); }
-      finally { refreshBtn.disabled = false; }
-    });
+    if (refreshBtn && refreshDialog) {
+      refreshBtn.addEventListener('click', () => {
+        if (!window.jamIsHost || !linkEl.value || refreshDialog.open) return;
+        refreshDialog.returnValue = '';
+        refreshDialog.showModal();
+      });
+      refreshDialog.addEventListener('close', async () => {
+        if (refreshDialog.returnValue !== 'replace' || !window.jamIsHost || !linkEl.value) return;
+        refreshBtn.disabled = true;
+        refreshBtn.setAttribute('aria-busy', 'true');
+        const deviceId = window.browserPlayback ? window.browserPlayback.id : '';
+        try {
+          const jam = await api('/alexa/jam/start/', { device_id: deviceId });
+          renderJam({ ...jam, host: true });
+          toast('Jam invite replaced', 'ok');
+        } catch (error) {
+          toast(error.message, 'error');
+        } finally {
+          refreshBtn.disabled = false;
+          refreshBtn.removeAttribute('aria-busy');
+        }
+      });
+    }
 
     const copyBtn = document.getElementById('jam-copy-btn');
     if (copyBtn) copyBtn.addEventListener('click', async () => {
@@ -655,38 +680,76 @@
       }
     });
 
-    if (qrBtn) qrBtn.addEventListener('click', async () => {
-      if (!linkEl.value) return;
-      if (!qrPanel.hidden) {
-        qrPanel.hidden = true;
-        qrBtn.textContent = 'Show QR';
-        return;
-      }
-      try {
-        if (!jamQrObjectUrl) {
-          const res = await fetch('/alexa/jam/qr/', { credentials: 'same-origin', cache: 'no-store' });
-          if (!res.ok) throw new Error('Could not load QR code');
-          jamQrObjectUrl = URL.createObjectURL(await res.blob());
+    if (qrBtn && qrDialog && qrStatus && qrImg) {
+      qrBtn.addEventListener('click', async () => {
+        if (!linkEl.value || qrDialog.open) return;
+        qrStatus.hidden = !!jamQrObjectUrl;
+        qrImg.hidden = !jamQrObjectUrl;
+        qrDialog.showModal();
+        if (jamQrObjectUrl || qrRequest) return;
+
+        const request = new AbortController();
+        qrRequest = request;
+        qrStatus.textContent = 'Loading QR code…';
+        try {
+          const response = await fetch('/alexa/jam/qr/', {
+            credentials: 'same-origin', cache: 'no-store', signal: request.signal
+          });
+          if (!response.ok) throw new Error('Could not load the QR code.');
+          const image = await response.blob();
+          if (request.signal.aborted) return;
+          jamQrObjectUrl = URL.createObjectURL(image);
           qrImg.src = jamQrObjectUrl;
+          qrImg.hidden = false;
+          qrStatus.hidden = true;
+        } catch (error) {
+          if (!request.signal.aborted) qrStatus.textContent = error.message || 'Could not load the QR code.';
+        } finally {
+          if (qrRequest === request) qrRequest = null;
         }
-        qrPanel.hidden = false;
-        qrBtn.textContent = 'Hide QR';
-      } catch (e) {
-        toast(e.message || 'Could not load QR code', 'error');
-      }
-    });
+      });
+    }
 
     const endBtn = document.getElementById('jam-end-btn');
-    if (endBtn) endBtn.addEventListener('click', async () => {
-      if(!confirm(window.jamIsHost?'End this Jam for everyone?':'Leave this Jam?'))return;
-      endBtn.disabled=true;endBtn.setAttribute('aria-busy','true');
-      try { renderJam(await api(window.jamIsHost ? '/alexa/jam/stop/' : '/api/jam/leave/', {})); toast(window.jamIsHost?'Jam ended':'You left the Jam', 'ok'); }
-      catch (e) { toast(e.message, 'error'); } finally {endBtn.disabled=false;endBtn.removeAttribute('aria-busy');}
-    });
+    if (endBtn && endDialog) {
+      endBtn.addEventListener('click', () => {
+        const host = window.jamIsHost;
+        document.getElementById('jam-end-title').textContent = host ? 'End Jam?' : 'Leave Jam?';
+        document.getElementById('jam-end-description').textContent = host
+          ? 'Everyone will be disconnected from this Jam.'
+          : 'You can use the invite link to rejoin while the Jam is still active.';
+        document.getElementById('jam-confirm-end-btn').textContent = host ? 'End Jam' : 'Leave Jam';
+        endDialog.returnValue = '';
+        endDialog.showModal();
+      });
+      endDialog.addEventListener('close', async () => {
+        if (endDialog.returnValue !== 'end' || !window.jamPlaybackState?.active) return;
+        const host = window.jamIsHost;
+        endBtn.disabled = true;
+        endBtn.setAttribute('aria-busy', 'true');
+        try {
+          const params = host && window.browserPlayback ? { device_id: window.browserPlayback.id } : {};
+          await api(host ? '/alexa/jam/stop/' : '/api/jam/leave/', params);
+          if (window.JAM_GUEST) {
+            closeJamModal();
+            showJamEnded('You left the Jam', 'Open the invite to join again.');
+          } else {
+            toast(host ? 'Jam ended' : 'You left the Jam', 'ok');
+          }
+          if (window.JAM_GUEST) window.syncJamPlayback?.({ active: false });
+          else renderJam({ active: false });
+        } catch (e) {
+          toast(e.message, 'error');
+        } finally {
+          endBtn.disabled = false;
+          endBtn.removeAttribute('aria-busy');
+        }
+      });
+    }
 
-    api('/api/jam/state/').then(renderJam).catch(() => setJamLiveIndicator(false));
+    if (window.OPEN_JAM_ON_LOAD) openJamModal();
+    loadJam();
 
-    window.openJamModal = openJamModal;
     window.closeJamModal = closeJamModal;
     window.renderJam = renderJam;
     window.setJamLiveIndicator = setJamLiveIndicator;
