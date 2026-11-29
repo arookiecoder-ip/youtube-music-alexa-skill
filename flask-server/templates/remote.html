@@ -134,20 +134,28 @@
            and claiming menu semantics would promise a keyboard contract it does not keep. #}
         <div class="profile-menu" id="profile-menu" role="group" aria-label="Account menu">
           <div class="profile-menu-user">
-            <div class="profile-menu-avatar">{{ (remote_username or 'U')[:1]|upper }}</div>
-            <div><span>{{ 'Listening in' if jam_guest else 'Signed in as' }}</span><strong>{{ remote_username or 'User' }}</strong></div>
+            <div class="profile-menu-avatar" aria-hidden="true">{{ (remote_username or 'U')[:1]|upper }}</div>
+            <div>
+              <strong>{{ remote_username or 'User' }}</strong>
+              {% if jam_guest %}<span>Listening in a Jam</span>{% endif %}
+            </div>
           </div>
           {% if not jam_guest %}
-          <div class="profile-alert" id="profile-alert" role="alert" hidden>
-            <strong>Finish setting up</strong>
-            <ul id="profile-alert-list"></ul>
-            <a href="/account#panel-providers">Open your account</a>
+          {% if account_available %}
+          <a class="jam-owner-only profile-menu-link" href="/account">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/></svg>
+            Account settings
+            <svg class="profile-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </a>
+          {% endif %}
+          <div class="profile-menu-status jam-owner-only" role="group" aria-labelledby="profile-connections-title">
+            <h3 id="profile-connections-title">Connections</h3>
+            {% if alexa_access_enabled %}<div><strong>Amazon Alexa</strong><span id="status-amazon">Checking&hellip;</span></div>{% endif %}
+            <div><strong>YouTube Music</strong><span id="status-yt-headers">Checking&hellip;</span></div>
           </div>
-          <div class="profile-menu-status jam-owner-only">
-            {% if alexa_access_enabled %}<div><strong>Amazon</strong> <span id="status-amazon">Checking&hellip;</span></div>{% endif %}
-            <div><strong>YouTube</strong> <span id="status-yt-headers">Checking&hellip;</span></div>
-          </div>
-          {% if account_available %}<a class="jam-owner-only profile-menu-link" href="/account">Your account</a>{% endif %}
+          <p class="profile-alert" id="profile-alert" hidden>
+            Downloads need setup. <a href="/account#panel-providers">Set up downloads</a>
+          </p>
           {% endif %}
         </div>
       </div>

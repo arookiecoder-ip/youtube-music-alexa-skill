@@ -6,11 +6,15 @@
   if (!audio) return;
   const panel = document.getElementById('jam-session');
   let state = null, busy = false, stopped = true, current = '', lastSuccess = Date.now();
-  let timer, generation = 0, requestRunning = false, requestedState = null;
+  let timer, generation = 0, requestRunning = false, pollAgain = false, requestedState = null;
   let inviteDevice;
   try { inviteDevice = sessionStorage.getItem('musicbox_jam_device_id') || sessionStorage.getItem('musicbox_browser_id'); } catch (_) {}
   const fallbackDevice = 'browser-' + crypto.randomUUID();
-  let lastAudioRetry = 0, lastSeek = -1;
+  let lastAudioRetry = 0, lastSeek = -1, pendingSeek = null;
+  let playAttempt = null, autoplayBlocked = false;
+  let durationReportedFor = '';
+  const POLL_INTERVAL_MS = 1000;
+  const LOCAL_DRIFT_TOLERANCE_MS = 250;
   let renderedOutputs, renderedMembers, renderedVolumes;
   let commandTail = Promise.resolve();
   let volumeAcknowledgements = [];
@@ -26,8 +30,12 @@
   function publishPlayback(playback) {
     const output = state?.outputs.find(item => playback.selected.includes(item.device) && item.device === deviceId())
       || state?.outputs.find(item => playback.selected.includes(item.device));
+    const localCursor = playback.mode === 'single' && listensInBrowser() &&
+      current === playback.entry_id && lastSeek === playback.seek_revision &&
+      !pendingSeek && !audio.seeking && audio.readyState >= 1;
     const snapshot = {
       ...playback,
+      position_ms: localCursor ? Math.round(audio.currentTime * 1000) : playback.position_ms,
       jam_playback: true,
       playback_revision: 0,
       state_updated_at: (playback.server_time_ms || Date.now()) / 1000,
@@ -56,6 +64,7 @@
       if (session !== generation) return result;
       if (result.playback && result.playback.revision >= state.playback.revision) {
         state = {...state, playback: result.playback};
+        if (action === 'seek') syncAudio();
         result.now_playing = publishPlayback(state.playback);
         result.paused = !state.playback.playing;
       }
@@ -183,7 +192,9 @@
 
   function renderOutputs(playback) {
     const container = $('outputs');
-    const key = JSON.stringify([state.outputs, playback.mode, playback.selected, playback.targets]);
+    const displayedOutputs = state.outputs.map(({ device, username, name, online, error, devices }) =>
+      [device, username, name, online, error, devices]);
+    const key = JSON.stringify([displayedOutputs, playback.mode, playback.selected, playback.targets]);
     if (key === renderedOutputs || container.contains(document.activeElement)) return;
     renderedOutputs = key;
     const groups = new Map();
@@ -287,18 +298,94 @@
     return row;
   }
 
-  async function syncAudio() {
-    const p=state.playback;
-    if(!state.listen || p.targets?.[deviceId()]?.startsWith('alexa:') || !p.video_id) {audio.pause();return;}
-    if(!p.duration_ms && Number.isFinite(audio.duration) && audio.duration>0) control('duration',{entry_id:p.entry_id,duration_ms:Math.round(audio.duration*1000)});
-    if(audio.error && Date.now()-lastAudioRetry>5000) {lastAudioRetry=Date.now();current='';}
-    if(current!==p.entry_id) {current=p.entry_id;audio.src='/api/jam/audio/'+encodeURIComponent(p.video_id);audio.load();}
-    if(audio.readyState>0) {if(lastSeek!==p.seek_revision || Math.abs(audio.currentTime*1000-p.position_ms)>1500) audio.currentTime=p.position_ms/1000;lastSeek=p.seek_revision;}
-    if (p.playing) window.browserPlayback?.audio.pause();
-    if(p.playing && audio.paused) {
-      try{await audio.play();notice('');}catch(_){notice('Tap Enable audio to listen on this browser.');$('enable-audio').hidden=false;}
-    } else if(!p.playing)audio.pause();
+  function listensInBrowser(device = deviceId()) {
+    return state?.listen && !state.playback.targets?.[device]?.startsWith('alexa:');
   }
+
+  function applyPendingSeek() {
+    if (!pendingSeek || audio.readyState < 1 || audio.seeking) return;
+    const seek = pendingSeek;
+    pendingSeek = null;
+    lastSeek = seek.revision;
+    if (Math.abs(audio.currentTime - seek.seconds) > 0.02) audio.currentTime = seek.seconds;
+  }
+
+  function playAudio() {
+    if (playAttempt || autoplayBlocked || !audio.paused || audio.ended) return;
+    const attempt = audio.play();
+    playAttempt = attempt;
+    attempt.then(() => {
+      if (playAttempt !== attempt) return;
+      notice('');
+      enable.hidden = true;
+    }).catch(failure => {
+      if (playAttempt !== attempt || failure.name === 'AbortError') return;
+      if (failure.name === 'NotAllowedError') {
+        autoplayBlocked = true;
+        notice('Tap Enable audio to listen on this browser.');
+        enable.hidden = false;
+      }
+    }).finally(() => {
+      if (playAttempt === attempt) playAttempt = null;
+    });
+  }
+
+  function syncAudio() {
+    const playback = state.playback;
+    if (!listensInBrowser() || !playback.video_id) {
+      audio.pause();
+      audio.playbackRate = 1;
+      pendingSeek = null;
+      lastSeek = -1;
+      return;
+    }
+
+    if (audio.error && Date.now() - lastAudioRetry > 5000) {
+      lastAudioRetry = Date.now();
+      current = '';
+    }
+    if (current !== playback.entry_id) {
+      current = playback.entry_id;
+      lastSeek = -1;
+      pendingSeek = null;
+      playAttempt = null;
+      durationReportedFor = '';
+      audio.src = '/api/jam/audio/' + encodeURIComponent(playback.video_id);
+      audio.load();
+    }
+    if (lastSeek !== playback.seek_revision && pendingSeek?.revision !== playback.seek_revision) {
+      pendingSeek = { revision: playback.seek_revision, seconds: playback.position_ms / 1000 };
+    }
+    applyPendingSeek();
+
+    // Explicit seek revisions move the media cursor once. Room snapshots can
+    // lag while an output buffers, so treat ordinary drift as a rate adjustment.
+    const drift = playback.position_ms - audio.currentTime * 1000;
+    const canCorrect = playback.mode === 'multiple' && playback.playback_confirmed &&
+      playback.playing && !audio.paused && !audio.seeking && !pendingSeek && !audio.ended;
+    const rate = canCorrect && Math.abs(drift) > LOCAL_DRIFT_TOLERANCE_MS
+      ? 1 + Math.max(-0.04, Math.min(0.04, drift / 20000))
+      : 1;
+    if (Math.abs(audio.playbackRate - rate) >= 0.005) audio.playbackRate = rate;
+
+    if (playback.playing) {
+      if (window.browserPlayback && !window.browserPlayback.audio.paused) window.browserPlayback.audio.pause();
+      playAudio();
+    } else {
+      audio.pause();
+    }
+  }
+
+  function refreshSoon() {
+    if (stopped) return;
+    if (requestRunning) {
+      pollAgain = true;
+      return;
+    }
+    clearTimeout(timer);
+    void poll();
+  }
+
   async function poll() {
     if (stopped || requestRunning) return;
     const revision = generation;
@@ -321,9 +408,11 @@
       lastSuccess = Date.now();
       render();
       if (state.error) error(state.error);
-      await syncAudio();
-      if (revision !== generation) return;
-      const playingInBrowser = state.listen && !state.playback.targets?.[device]?.startsWith('alexa:');
+      syncAudio();
+      const playingInBrowser = listensInBrowser(device);
+      const currentTrack = playingInBrowser && current === state.playback.entry_id;
+      const settling = !!pendingSeek || audio.seeking || lastSeek !== state.playback.seek_revision;
+      const confirmed = currentTrack && !settling && (audio.readyState >= 3 || audio.ended) && !audio.error;
       const presence = await api('/api/jam/presence/', {
         device_id: device,
         name: 'This browser',
@@ -334,11 +423,12 @@
         status: {
           target_id: 'phone',
           seek_revision: Math.max(0, lastSeek),
-          video_id: current === state.playback.entry_id ? state.playback.video_id : '',
-          entry_id: current,
-          playing: !audio.paused,
-          confirmed: audio.readyState >= 3 && !audio.error,
-          processing: playingInBrowser && state.playback.playing && audio.readyState < 3,
+          video_id: currentTrack ? state.playback.video_id : '',
+          entry_id: currentTrack ? current : '',
+          playing: currentTrack && !audio.paused && !audio.ended,
+          ended: confirmed && audio.ended,
+          confirmed,
+          processing: playingInBrowser && (settling || state.playback.playing && !confirmed),
           position_ms: Math.max(0, Math.round(audio.currentTime * 1000)),
           volume: Math.round(audio.volume * 100)
         }
@@ -354,11 +444,16 @@
     } catch (e) {
       if (revision !== generation) return;
       error(e.message);
-      if (Date.now() - lastSuccess > 12000) audio.pause();
+      if (Date.now() - lastSuccess > 12000) {
+        audio.pause();
+        lastSeek = -1;
+        pendingSeek = null;
+      }
     } finally {
       requestRunning = false;
       clearTimeout(timer);
-      if (!stopped) timer = setTimeout(poll, 1000);
+      if (!stopped) timer = setTimeout(poll, pollAgain ? 0 : POLL_INTERVAL_MS);
+      pollAgain = false;
     }
   }
 
@@ -371,6 +466,12 @@
     state = null;
     current = '';
     lastSeek = -1;
+    pendingSeek = null;
+    playAttempt = null;
+    autoplayBlocked = false;
+    durationReportedFor = '';
+    lastSuccess = Date.now();
+    audio.playbackRate = 1;
     renderedOutputs = renderedMembers = renderedVolumes = undefined;
     volumeAcknowledgements = [];
     for (const timeout of volumeTimers.values()) clearTimeout(timeout);
@@ -387,8 +488,30 @@
       window.connectSSE?.();
     }
   }
-  const enable=button('Enable audio',async()=>{try{await audio.play();enable.hidden=true;notice('');}catch(e){error(e.message);}},'btn-accent');enable.id='jam-session-enable-audio';enable.hidden=true;$('notice').after(enable);
-  audio.onloadedmetadata=()=>{if(state?.listen)audio.currentTime=(state.playback.position_ms||0)/1000;if(state?.playback.duration_ms===0&&Number.isFinite(audio.duration))control('duration',{entry_id:state.playback.entry_id,duration_ms:Math.round(audio.duration*1000)});};
+  const enable = button('Enable audio', () => {
+    autoplayBlocked = false;
+    playAudio();
+  }, 'btn-accent');
+  enable.id = 'jam-session-enable-audio';
+  enable.hidden = true;
+  $('notice').after(enable);
+  audio.addEventListener('loadedmetadata', () => {
+    if (!listensInBrowser() || current !== state.playback.entry_id) return;
+    applyPendingSeek();
+    if (state.playback.duration_ms || durationReportedFor === current ||
+        !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const entry = current;
+    const duration = Math.round(audio.duration * 1000);
+    durationReportedFor = entry;
+    send(() => ({ action: 'duration', entry_id: entry, duration_ms: duration }))
+      .catch(() => { if (durationReportedFor === entry) durationReportedFor = ''; });
+  });
+  audio.addEventListener('seeked', () => {
+    if (!listensInBrowser()) return;
+    applyPendingSeek();
+    if (!audio.seeking) refreshSoon();
+  });
+  audio.addEventListener('ended', refreshSoon);
   $('multiple').onchange=()=>control('configure',{mode:$('multiple').checked?'multiple':'single',selected:$('multiple').checked?state.playback.selected.filter(id => !state.playback.targets?.[id]?.startsWith('alexa:')):state.playback.selected.slice(0,1),targets:state.playback.targets});
   window.syncJamPlayback = syncPlayback;
   if (window.jamPlaybackState) syncPlayback(window.jamPlaybackState);
@@ -401,5 +524,5 @@
   window.addEventListener('pageshow', event => {
     if (event.persisted && requestedState?.active) syncPlayback(requestedState);
   });
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!stopped)poll();});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshSoon(); });
 })();

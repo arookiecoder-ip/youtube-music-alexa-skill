@@ -298,27 +298,12 @@
     if (!node) return;
     node.textContent = text;
     node.classList.toggle('is-ok', !!ok);
-    node.classList.toggle('is-bad', !ok);
+    node.classList.toggle('is-bad', ok === false);
   }
 
-  function renderAlerts(status) {
+  function renderDownloadStatus(status) {
     const alert = document.getElementById('profile-alert');
-    const list = document.getElementById('profile-alert-list');
-    if (!alert || !list) return;
-    const missing = [];
-    if (status.alexa_access_enabled === true && !status.amazon_connected) missing.push('Amazon / Alexa is not connected.');
-    // The server's own session is not this account being linked; it plays music
-    // but is not reported here as a connection.
-    if (!status.youtube_own_session) missing.push('YouTube Music is not connected.');
-    if (status.youtube_cookies_source === 'none') {
-      missing.push('No download cookies are saved.');
-    }
-    list.replaceChildren(...missing.map((text) => {
-      const item = document.createElement('li');
-      item.textContent = text;
-      return item;
-    }));
-    alert.hidden = missing.length === 0;
+    if (alert) alert.hidden = status.youtube_cookies_source !== 'none';
   }
 
   trigger.addEventListener('click', async (event) => {
@@ -331,18 +316,25 @@
       window.updateAmazonAccess?.(status.alexa_access_enabled === true);
       window.setAmazonConnection?.(status.amazon_connected);
       paint('status-amazon', status.amazon_connected ? 'Connected' : 'Not connected',
-        status.amazon_connected);
+        !!status.amazon_connected);
       const youtubeOwn = !!status.youtube_own_session;
       paint('status-yt-headers',
         status.youtube_browser_refreshing ? 'Refreshing'
           : status.youtube_browser_reconnect_required ? 'Needs attention'
             : youtubeOwn ? 'Connected' : 'Not connected',
-        youtubeOwn);
-      renderAlerts(status);
+        status.youtube_browser_refreshing ? null : youtubeOwn && !status.youtube_browser_reconnect_required);
+      renderDownloadStatus(status);
     } catch (_) {
       paint('status-amazon', 'Check failed', false);
       paint('status-yt-headers', 'Check failed', false);
     }
+  });
+
+  wrap.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !wrap.classList.contains('open')) return;
+    wrap.classList.remove('open');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.focus();
   });
 
   document.addEventListener('click', (event) => {

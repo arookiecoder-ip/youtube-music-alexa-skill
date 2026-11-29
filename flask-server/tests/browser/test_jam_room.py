@@ -85,7 +85,8 @@ class JamBrowserTests(unittest.TestCase):
         page.get_by_role('button',name='Join Jam').click()
         expect(page.locator('#jam-modal')).to_be_visible()
         self.assertNotIn('/jam-room/', page.url)
-        expect(page.locator('#jam-session-output-title')).to_be_hidden()
+        expect(page.locator('#jam-session-outputs')).to_be_hidden()
+        expect(page.locator('#jam-session-multiple')).to_be_hidden()
         expect(page.locator('#jam-modal').get_by_role('heading', name='Participants')).to_be_visible()
         page.get_by_role('button', name='Close Jam').click()
         expect(page.locator('#np-title')).to_have_text('First')
@@ -105,7 +106,13 @@ class JamBrowserTests(unittest.TestCase):
         friend.get_by_role('button', name='Close Jam').click()
         expect(friend.locator('#np-title')).to_have_text('First')
         self.page.goto(self.origin+'/jam-room/')
+        current = self.case.rooms.transact('room')
+        self.case.rooms.transact('room', 'configure', {
+            'command_id': 'clear-for-selection', 'revision': current['revision'],
+            'mode': 'single', 'selected': [],
+        })
         expect(self.page.locator('#jam-session-outputs input')).to_have_count(2)
+        expect(self.page.locator('#jam-session-outputs input:checked')).to_have_count(0)
         self.page.locator('#jam-session-multiple').check()
         expect(self.page.locator('#jam-session-multiple')).to_be_checked()
         self.page.locator('#jam-session-outputs input').nth(0).check()
