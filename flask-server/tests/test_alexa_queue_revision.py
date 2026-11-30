@@ -2,6 +2,7 @@
 from unittest import mock
 import threading
 from test_next_track import NextTrackBase, _meta, server
+from youtube_stream import StreamError
 
 
 class AlexaQueueRevisionTests(NextTrackBase):
@@ -403,6 +404,75 @@ class AlexaQueueRevisionTests(NextTrackBase):
         with mock.patch.object(server.time,'sleep',side_effect=pause), mock.patch.object(server,'_schedule_play_dispatch') as dispatch:
             server._promote_after_finish('A')
         dispatch.assert_not_called()
+
+    def test_finish_recovery_skips_only_confirmed_unavailable_successors(self):
+        bad, good = 'b' * 11, 'c' * 11
+        for code, expected in (('track_unavailable', good), ('resolve_timeout', bad)):
+            with self.subTest(code=code):
+                self._set_queue([_meta('A'), _meta(bad), _meta(good)])
+                server._now_playing.update(playing=False, _alexa_finished_token='0|A|attempt')
+                resolver = mock.Mock()
+                resolver.resolve.side_effect = [StreamError(code), {}]
+                with mock.patch.object(server.time, 'sleep'), \
+                        mock.patch.object(server, '_promote_next_track', return_value=False), \
+                        mock.patch.object(server, '_youtube_stream_for', return_value=resolver), \
+                        mock.patch.object(server, '_schedule_play_dispatch') as dispatch, \
+                        mock.patch.object(server, '_notify_sse'):
+                    server._promote_after_finish('A')
+                self.assertEqual(server._now_playing['video_id'], expected)
+                self.assertEqual(dispatch.call_args.args[:2], (self.SERIAL, expected))
+
+    def test_output_change_during_successor_check_cannot_dispatch_to_echo(self):
+        self._set_queue([_meta('A'), _meta('b' * 11)])
+        server._now_playing.update(playing=False, _alexa_finished_token='0|A|attempt')
+        resolver = mock.Mock()
+        def handoff(_):
+            self.output['playback_output'] = 'phone'
+        resolver.resolve.side_effect = handoff
+        with mock.patch.object(server.time,'sleep'), \
+                mock.patch.object(server, '_promote_next_track', return_value=False), \
+                mock.patch.object(server, '_youtube_stream_for', return_value=resolver), \
+                mock.patch.object(server, '_schedule_play_dispatch') as dispatch:
+            server._promote_after_finish('A')
+        dispatch.assert_not_called()
+
+    def test_failed_prefetch_is_not_retried_after_the_current_song_finishes(self):
+        bad, good = 'b' * 11, 'c' * 11
+        self._set_queue([_meta('A'), _meta(bad), _meta(good)])
+        self.decision()
+        resolver = mock.Mock()
+        resolver.open.side_effect = StreamError('track_unavailable', 404)
+        with mock.patch.object(server, '_youtube_stream_for', return_value=resolver):
+            with server.app.test_request_context('/proxy/'):
+                response = server._serve_youtube_stream(bad, confirm=True)
+                self.assertEqual(response.status_code, 404)
+                response.close()
+            self.assertTrue(server._now_playing['playing'])
+            self.assertEqual(server._now_playing['video_id'], 'A')
+            server._now_playing.update(playing=False, _alexa_finished_token='0|A|attempt')
+            with mock.patch.object(server.time, 'sleep'), \
+                    mock.patch.object(server, '_promote_next_track', return_value=False), \
+                    mock.patch.object(server, '_schedule_play_dispatch') as dispatch, \
+                    mock.patch.object(server, '_notify_sse'):
+                server._promote_after_finish('A')
+        resolver.resolve.assert_called_once_with(good)
+        self.assertEqual(dispatch.call_args.args[:2], (self.SERIAL, good))
+
+    def test_authorized_finish_at_queue_tail_can_continue_radio(self):
+        self._set_queue([_meta('A')])
+        self.decision()
+        server._now_playing.update(playing=False, _alexa_finished_token='0|A|attempt')
+        with mock.patch.object(server.time,'sleep'), \
+                mock.patch.object(server, '_promote_next_track', return_value=False), \
+                mock.patch.object(server, '_extend_server_queue') as extend, \
+                mock.patch.object(server, '_schedule_play_dispatch') as dispatch:
+            def append(accept):
+                self.assertTrue(accept())
+                server._now_playing['queue'].append(_meta('B'))
+                return True
+            extend.side_effect = append
+            server._promote_after_finish('A')
+        self.assertEqual(dispatch.call_args.args[:2], (self.SERIAL, 'B'))
 
     def test_finish_recovery_never_wraps_finite_queue_or_steals_phone_output(self):
         self._set_queue([_meta('A')])

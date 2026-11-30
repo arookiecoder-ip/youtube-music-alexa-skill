@@ -36,7 +36,8 @@ class RouteContractTests(SecondFactorDoorTestBase):
     def test_history_missing_tracking_remains_pending_without_server_error(self):
         self.login_player()
         provider = mock.Mock(auth_type='BROWSER')
-        with mock.patch.object(self.server, '_get_ytmusic_home', return_value=provider):
+        with mock.patch.object(self.server, '_get_ytmusic_home', return_value=provider), \
+                mock.patch.object(self.server, '_with_youtube_auth_renewal', side_effect=lambda operation, identity: operation()):
             for song in ({'videoDetails': {'videoId': 'AAAAAAAAAAA'}},
                          {'playbackTracking': None},
                          {'playbackTracking': {'videostatsPlaybackUrl': {}}}):
@@ -53,6 +54,42 @@ class RouteContractTests(SecondFactorDoorTestBase):
             provider.add_history_item.assert_called_once_with(song)
             provider.add_history_item.return_value.status_code = 500
             self.assertEqual(self.client.post('/api/track/AAAAAAAAAAA/listen', json={}).status_code, 502)
+
+    def test_history_rejects_old_account_id_and_uses_only_the_active_accounts_client(self):
+        self.login_player()
+        provider = mock.Mock(auth_type='BROWSER')
+        provider.get_song.return_value = {'playbackTracking': {
+            'videostatsPlaybackUrl': {'baseUrl': 'https://music.youtube.com/tracking'}}}
+        provider.add_history_item.return_value.status_code = 204
+        path = '/api/track/AAAAAAAAAAA/listen'
+        with mock.patch.object(self.server, '_get_ytmusic_home', return_value=provider) as client, \
+                mock.patch.object(self.server, '_with_youtube_auth_renewal', side_effect=lambda operation, identity: operation()):
+            self.assertEqual(self.client.post(path, json={'account_id':'different'}).status_code, 409)
+            client.assert_not_called()
+            self.assertEqual(self.client.post(path, json={'account_id':self.user['id']}).status_code, 200)
+            client.assert_called_once_with('user:' + self.user['id'])
+
+    def test_history_renews_only_the_requesting_account_if_google_requires_login(self):
+        self.login_player()
+        expired = mock.Mock(auth_type='BROWSER')
+        expired.get_song.return_value = {'playabilityStatus': {'status':'LOGIN_REQUIRED'}}
+        renewed = mock.Mock(auth_type='BROWSER')
+        renewed.get_song.return_value = {'playbackTracking': {
+            'videostatsPlaybackUrl': {'baseUrl': 'https://music.youtube.com/tracking'}}}
+        renewed.add_history_item.return_value.status_code = 204
+        identity = 'user:' + self.user['id']
+        def renew(operation, account):
+            self.assertEqual(account, identity)
+            with self.assertRaises(PermissionError):
+                operation()
+            return operation()
+        with mock.patch.object(self.server, '_get_ytmusic_home', side_effect=[expired, renewed]) as client, \
+                mock.patch.object(self.server, '_with_youtube_auth_renewal', side_effect=renew) as refresh:
+            response = self.client.post('/api/track/AAAAAAAAAAA/listen', json={'account_id':self.user['id']})
+        self.assertEqual(response.status_code, 200)
+        refresh.assert_called_once()
+        self.assertEqual(client.call_args_list, [mock.call(identity), mock.call(identity)])
+        expired.add_history_item.assert_not_called()
 
     def test_public_information_routes_render_without_login(self):
         for path, heading in [('/privacy_policy/', 'Privacy'), ('/terms_of_use/', 'Terms of use')]:

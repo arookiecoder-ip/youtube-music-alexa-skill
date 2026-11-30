@@ -6391,10 +6391,17 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
                 output = _playback_output.snapshot()
                 if (output['playback_output'] == 'alexa'
                         and output['output_token'] == echo_output_token
-                        and _now_playing.get('alexa_intent_at') == echo_intent
-                        and _now_playing.get('video_id') == video_id):
-                    _now_playing['_alexa_stream_failure'] = dict(video_id=video_id,
-                        intent_at=echo_intent, output_token=echo_output_token, code=error.code)
+                        and _now_playing.get('alexa_intent_at') == echo_intent):
+                    current = _now_playing.get('video_id')
+                    if current == video_id:
+                        _now_playing['_alexa_stream_failure'] = dict(video_id=video_id,
+                            intent_at=echo_intent, output_token=echo_output_token, code=error.code)
+                    else:
+                        pending = _now_playing.get('_alexa_pending') or {}
+                        if (pending.get('current_video') == current and pending.get('next_video') == video_id
+                                and pending.get('intent_at') == echo_intent and pending.get('output_token') == echo_output_token
+                                and pending.get('queue_signature') == _alexa_queue_signature_locked()):
+                            pending['unavailable_video'] = video_id
         # Upstream URLs/cookies never cross the API or enter the journal.
         response, status = error_response('Audio stream is temporarily unavailable.', error.status,
             code=error.code, retryable=error.status in (502, 503))
@@ -6816,7 +6823,56 @@ def _promote_after_finish(prev_video_id, expected_token=None, expected_intent=No
             target = queue[0]
         output = _playback_output.snapshot()
         serial = output.get('output_serial')
-        if not target or not serial:
+        needs_continuation = (target is None and not pending.get('loop') and queue
+                              and index == len(queue) - 1 and queue[index].get('video_id') == prev_video_id
+                              and pending.get('current_video') == prev_video_id
+                              and pending.get('token') == expected_token
+                              and pending.get('intent_at') == expected_intent
+                              and pending.get('output_token') == expected_output)
+    if not serial:
+        return
+    if needs_continuation:
+        _extend_server_queue(accept=relevant_locked)
+    with _np_lock:
+        if not relevant_locked():
+            return
+        queue = _now_playing.get('queue') or []
+        index = _now_playing.get('queue_index')
+        target = _resolve_next_track(queue, prev_video_id, index)
+        if not target and pending.get('loop') and queue and index == len(queue)-1:
+            target = queue[0]
+        if not target:
+            return
+        signature = _alexa_queue_signature_locked()
+        unavailable_video = (pending.get('unavailable_video')
+            if pending.get('queue_signature') == signature and pending.get('current_video') == prev_video_id
+            and pending.get('intent_at') == expected_intent and pending.get('output_token') == expected_output
+            and pending.get('token') == expected_token else None)
+        start = next(i for i, item in enumerate(queue) if item is target)
+        candidates = queue[start:start + 4]
+    for target in candidates:
+        video_id = target.get('video_id')
+        if video_id == unavailable_video and unavailable_video:
+            continue
+        if not _valid_video_id(video_id):
+            break
+        try:
+            _youtube_stream_for().resolve(video_id)
+        except StreamError as error:
+            if error.code == 'track_unavailable':
+                continue
+        break
+    else:
+        with _np_lock:
+            if not relevant_locked() or _alexa_queue_signature_locked() != signature:
+                return
+            _now_playing.update(playback_processing=False,
+                playback_error={'type': 'unavailable', 'message': 'No playable next song was found.'},
+                updated_at=time.time())
+        _notify_sse()
+        return
+    with _np_lock:
+        if not relevant_locked() or _alexa_queue_signature_locked() != signature:
             return
         intent = time.time()
         _now_playing.update(video_id=target['video_id'], title=target.get('title',''),
@@ -6860,7 +6916,7 @@ def _queue_neighbor(action):
     return (target_idx, queue[target_idx]), None
 
 
-def _extend_server_queue():
+def _extend_server_queue(accept=None):
     """Append the radio continuation of the queue's last track to the visible
     queue (dedup against what's already there). Returns True iff it grew."""
     try:
@@ -6895,7 +6951,7 @@ def _extend_server_queue():
         with _np_lock:
             live = list(_now_playing.get('queue') or [])
             # Only append if the queue hasn't been replaced meanwhile.
-            if not live or live[-1].get('video_id') != last_id:
+            if not live or live[-1].get('video_id') != last_id or (accept is not None and not accept()):
                 return False
             _now_playing['queue'] = live + new_items
             _now_playing['updated_at'] = time.time()
@@ -13593,16 +13649,23 @@ def api_track_listen(video_id):
     if not _valid_video_id(video_id):
         return jsonify({'error': 'Invalid video id.'}), 400
     from ytmusicapi.auth.types import AuthType
-    if _get_ytmusic_home().auth_type == AuthType.UNAUTHORIZED:
-        return jsonify({'error': 'YouTube Music authentication required.'}), 403
     body = request.get_json(silent=True) or {}
+    identity = _current_identity()
+    expected_account = body.get('account_id') if isinstance(body, dict) else None
+    if expected_account is not None and expected_account != _identity_account_id(identity):
+        return error_response('The signed-in account changed.', 409, code='history_account_changed')
+
     # Return success only after Google confirms the write. The phone retains
     # pending local history on failures and retries after reconnect.
-    try:
-        yt = _get_ytmusic_home()
+    def submit():
+        yt = _get_ytmusic_home(identity)
+        if yt.auth_type == AuthType.UNAUTHORIZED:
+            raise PermissionError('YouTube Music authentication required.')
         song = yt.get_song(video_id)
         if not song:
             return error_response('Song unavailable.', 502)
+        if (song.get('playabilityStatus') or {}).get('status') == 'LOGIN_REQUIRED':
+            raise PermissionError('YouTube Music authentication required.')
         tracking = song.get('playbackTracking')
         playback = tracking.get('videostatsPlaybackUrl') if isinstance(tracking, dict) else None
         if not isinstance(playback, dict) or not playback.get('baseUrl'):
@@ -13612,9 +13675,16 @@ def api_track_listen(video_id):
             return error_response('YouTube history sync is pending. Playback can continue.',
                                   409, code='history_sync_pending', retryable=True)
         result = yt.add_history_item(song)
-        if getattr(result, 'status_code', 0) != 204:
+        status = getattr(result, 'status_code', 0)
+        if status in (401, 403):
+            raise PermissionError('YouTube Music authentication required.')
+        if status != 204:
             return error_response('Google rejected history sync.', 502)
         return jsonify({'ok': True})
+    try:
+        return _with_youtube_auth_renewal(submit, identity)
+    except PermissionError:
+        return jsonify({'error': 'YouTube Music authentication required.'}), 403
     except Exception:
         logger.exception('Google history sync failed')
         return error_response('History sync failed. Retry later.', 502)
