@@ -6,8 +6,10 @@
       .catch(function() {});
   }
   if ('serviceWorker' in navigator && !window.JAM_GUEST) {
+    const version = document.currentScript ? new URL(document.currentScript.src).search : '';
+    const workerUrl = '/service-worker.js' + version;
     window.addEventListener('load', function() {
-      navigator.serviceWorker.register('/service-worker.js').then(function(reg) {
+      navigator.serviceWorker.register(workerUrl).then(function(reg) {
         // A worker already waiting means an update is pending from a previous
         // visit (the SW skipWaiting()s, so this is rare but possible).
         if (reg.waiting && window.showUpdateNotification) {

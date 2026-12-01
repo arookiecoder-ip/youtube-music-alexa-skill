@@ -14923,7 +14923,10 @@ self.addEventListener('install', (e) => {
   e.waitUntil((async () => {
     const cache = await caches.open(STATIC_CACHE);
     await Promise.allSettled(PRECACHE.map(
-      (u) => cache.add(new Request(u, { cache: 'no-cache' }))));
+      async (u) => {
+        const response = await fetch(u + '?v=' + VERSION, { cache: 'no-cache' });
+        if (response.ok) await cache.put(u, response);
+      }));
     await self.skipWaiting();
   })());
 });
@@ -14964,7 +14967,7 @@ self.addEventListener('fetch', (e) => {
       const cache = await caches.open(STATIC_CACHE);
       const cached = await cache.match(url.pathname);
       if (cached) return cached;
-      const resp = await fetch(req);
+      const resp = await fetch(url.pathname + '?v=' + VERSION);
       if (resp.ok) await cache.put(url.pathname, resp.clone());
       return resp;
     })());
