@@ -78,6 +78,7 @@ function makeSandbox(browser = false) {
       addEventListener() {},
     },
     Date,
+    performance: require('node:perf_hooks').performance,
     state: { lastActionAt: 0, lastActionIntent: null, GRACE_MS: 8000 },
     deviceEl: {value: browser ? (browser === "remote" ? "mobile:other-browser" : "mobile:browser-test") : "echo-test"},
     api: async () => ({ok:true}), toast() {}, fmt: ms => String(ms),
