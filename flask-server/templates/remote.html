@@ -126,7 +126,7 @@
           </svg>
         </button>
       </div>
-      <div class="profile-menu-wrap needs-login{{ ' jam-guest-profile' if jam_guest else '' }}" id="profile-menu-wrap" hidden>
+      <div class="profile-menu-wrap{{ ' needs-login' if not can_sign_out else '' }}{{ ' jam-guest-profile' if jam_guest else '' }}" id="profile-menu-wrap"{% if not can_sign_out %} hidden{% endif %}>
         <button class="profile-menu-trigger" id="profile-menu-trigger" type="button" aria-label="Account" aria-expanded="false" aria-controls="profile-menu">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
         </button>

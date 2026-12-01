@@ -52,6 +52,7 @@ class RouteContractTests(SecondFactorDoorTestBase):
             player = self.client.get('/home')
         self.assertEqual(player.status_code, 200)
         self.assertIn(b'id="player-signout"', player.data)
+        self.assertNotIn(b'id="profile-menu-wrap" hidden', player.data)
         with mock.patch.object(self.server, '_youtube_browser_sessions'):
             self.assertEqual(self.client.post('/logout/', json={}).json, {'ok': True})
 
