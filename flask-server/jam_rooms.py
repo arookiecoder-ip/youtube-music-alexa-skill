@@ -134,7 +134,10 @@ class JamRooms:
                 state['revision'] += 1
         state['anchored_at'] = now
 
-    def transact(self, token, action=None, body=None, member=None):
+    def transact(self, token, action=None, body=None, member=None, *, close=False):
+        """Read or update a Jam, optionally revoking it with the final snapshot."""
+        if close and (action or member):
+            raise ValueError('Only the host can close the Jam.')
         self.ensure()
         body = body or {}
         with self.database() as db:
@@ -195,7 +198,7 @@ class JamRooms:
                     raise ValueError('A command ID is required.')
                 duplicate = db.execute('SELECT 1 FROM jam_commands WHERE token=? AND id=?', (token, command)).fetchone()
                 if not duplicate:
-                    if action in ('remove', 'reorder', 'queue', 'shuffle', 'next', 'previous', 'select', 'repeat', 'configure', 'sort', 'clear_played', 'reshuffle', 'radio') and body.get('revision') != state['revision']:
+                    if action in ('remove', 'reorder', 'queue', 'shuffle', 'next', 'previous', 'select', 'repeat', 'configure', 'sort', 'clear_played', 'reshuffle', 'radio', 'clear') and body.get('revision') != state['revision']:
                         raise JamConflict('The Jam changed. Refresh and try again.')
                     if action=='configure':self._check_echo_reservations(db,token,body.get('selected',[]))
                     self._command(state, action, body)
@@ -204,7 +207,9 @@ class JamRooms:
                     state['revision'] += 1
                     db.execute('INSERT INTO jam_commands VALUES(?,?)', (token, command))
             after = (state['queue_index'], state['playing'], state['revision'], tuple(state['selected']),state.get('_running'),state.get('_report_seen'))
-            if action or before != after or clock_reversed:
+            if close:
+                db.execute('DELETE FROM jam_tokens WHERE token=?', (token,))
+            elif action or before != after or clock_reversed:
                 db.execute('UPDATE jam_rooms SET state=? WHERE token=?', (json.dumps(state), token))
             db.commit()
         result = copy.deepcopy(state)
@@ -237,7 +242,7 @@ class JamRooms:
 
     def _command(self, state, action, body):
         queue = state['queue']
-        if action in ('play','pause','seek','next','previous','select','queue','retry'):
+        if action in ('play','pause','seek','next','previous','select','queue','retry','clear'):
             state['transport_revision']=state.get('transport_revision',1)+1
         if action in ('play', 'pause', 'seek', 'next', 'previous', 'select') and not queue:
             raise ValueError('Add a song to the Jam first.')
@@ -311,6 +316,9 @@ class JamRooms:
             state['shuffle']=False
             queue.insert(target, queue.pop(source))
             state['queue_index'] = next(i for i, row in enumerate(queue) if row['entry_id'] == current)
+            state['queue_version'] += 1
+        elif action == 'clear':
+            state.update(queue=[], queue_index=-1, position_ms=0, playing=False)
             state['queue_version'] += 1
         elif action in ('shuffle','reshuffle'):
             upcoming = queue[state['queue_index'] + 1:]

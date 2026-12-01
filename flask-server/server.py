@@ -757,7 +757,7 @@ _LISTEN_PUSH_COOLDOWN = 60.0  # seconds between YouTube history pushes per video
 def _record_listen(video_id, title, artist, thumbnail_url):
     from ytmusicapi.auth.types import AuthType
     identity = _current_identity()
-    if not video_id or _get_ytmusic_home(identity).auth_type == AuthType.UNAUTHORIZED:
+    if not video_id:
         return
     with _listen_pushed_lock:
         last = _listen_pushed.get((identity, video_id), 0.0)
@@ -771,6 +771,8 @@ def _record_listen(video_id, title, artist, thumbnail_url):
         try:
             # ytmusicapi add_history_item requires a song object with tracking parameters
             yt_home = _get_ytmusic_home()
+            if yt_home.auth_type == AuthType.UNAUTHORIZED:
+                return
             song = yt_home.get_song(video_id)
             if song:
                 yt_home.add_history_item(song)
@@ -1348,7 +1350,7 @@ def _jam_url(token):
 
 # Anonymous browsers may control the independent room and browse public music.
 # They cannot call host playback or any private account action.
-_JAM_PATHS = ('/api/jam/session', '/api/jam/home', '/api/jam/leave', '/api/jam/state', '/api/jam/control', '/api/jam/presence', '/alexa/search')
+_JAM_PATHS = ('/api/jam/session', '/api/jam/home', '/api/jam/leave', '/api/jam/state', '/api/jam/control', '/api/jam/presence', '/alexa/search', '/alexa/suggest')
 _JAM_PUBLIC_GET_PREFIXES = (
     '/api/artist/', '/api/album/', '/api/explore/', '/api/track/',
     '/api/library/playlists/',
@@ -1693,6 +1695,9 @@ def require_api_key():
         if request.method not in ('GET', 'HEAD', 'OPTIONS'):
             if not (request.content_type or '').startswith('application/json'):
                 return jsonify({'error': 'unauthorized'}), 401
+        return None
+    # Let a revoked participant read the terminal state so its player can stop.
+    if path == '/api/jam/state' and request.method == 'GET' and session.get('jam'):
         return None
     # Jam guests: a valid guest cookie authorizes only the play/search/read
     # subset in _jam_request_allowed. Same JSON-body CSRF rule as above.
@@ -5849,6 +5854,7 @@ def app_queue():
     if command_id is not None and (not isinstance(command_id, str) or not 1 <= len(command_id) <= 128):
         return error_response('invalid command_id', 400)
     after = body.get('after')
+    browser_listen = None
     raw_tracks = body.get('tracks', [])
     if not _valid_video_id(after) or not isinstance(raw_tracks, list):
         return error_response('valid after and tracks array required', 400)
@@ -5938,6 +5944,13 @@ def app_queue():
                 _now_playing.pop('playback_error', None)
                 _now_playing.pop('_playback_error_event', None)
             item = queue[idx]
+            if (playing is True and not buffering and report_sequence is not None
+                    and owner.startswith('browser-') and playback_instance):
+                occurrence = (owner, after, playback_instance)
+                if _now_playing.get('_browser_history_occurrence') != occurrence:
+                    _now_playing['_browser_history_occurrence'] = occurrence
+                    browser_listen = (after, item.get('title', ''), item.get('artist', ''),
+                                      item.get('thumbnail', ''))
             _now_playing.update({'video_id': after, 'queue_index': idx,
                                  'title': item.get('title', ''), 'artist': item.get('artist', ''),
                                  'artists': item.get('artists', []), 'thumbnail': item.get('thumbnail', ''),
@@ -5979,6 +5992,8 @@ def app_queue():
         else:
             response = {'ok': True, 'alexa_scheduled': start_playback}
     _notify_sse()
+    if browser_listen:
+        _record_listen(*browser_listen)
     if owner is not None:
         _playback_output.heartbeat(owner, output_token)
     if audio_changed:
@@ -8011,17 +8026,12 @@ def _no_store(resp):
 @app.route("/remote/", methods=["GET"])
 def remote_page():
     if _jam_guest():
-        return redirect('/jam-room/')
+        return _render_root_shell()
     # The canonical URL is now the bare domain; keep /remote/ alive for old
     # bookmarks and installed PWAs but bounce them to the clean URL. The
     # key-in-URL scheme still serves here directly (see root()).
     if _remote_login_enabled():
         return redirect(_safe_spa_target(request.args.get('next')))
-    if _jam_guest() and not _valid_key_supplied():
-        return _no_store(app.make_response(render_template(
-            'remote.html', asset_v=_STATIC_VERSION,
-            jam_guest=True, remote_username='Jam guest',
-            is_authenticated=False)))
     mu_user = _mu_web_identity()
     is_auth = _ytmusic_is_authenticated()
     return _no_store(app.make_response(render_template(
@@ -8071,20 +8081,78 @@ def jam_start():
     return jsonify({'ok': True, 'active': True, 'url': _jam_url(token)})
 
 
+def _restore_jam_playback(token, playback, browser_id):
+    """Install the final Jam queue under the account's playback lock."""
+    output = _playback_output.snapshot()
+    queue = playback['queue']
+    index = playback['queue_index']
+    track = queue[index] if 0 <= index < len(queue) else {}
+    keep_echo = (bool(track) and output['playback_output'] == 'alexa'
+                 and _now_playing.get('_jam_driver_room') == token
+                 and _now_playing.get('_jam_driver_entry') == track.get('entry_id')
+                 and _now_playing.get('video_id') == track['video_id'])
+    _now_playing['_jam_keep_playing_room'] = token
+    if _now_playing.get('_jam_driver_room') == token:
+        _now_playing.pop('_jam_driver_room', None)
+    if keep_echo:
+        # The Echo already has the right track and cursor. Keep its stream
+        # and in-flight confirmation while installing the final queue order.
+        _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True)
+        return
+
+    online = {device['id'] for device in _mobile_devices.list()}
+    targets = playback.get('targets', {})
+    selected = {device for device in playback['selected'] if not targets.get(device, '').startswith('alexa:')}
+    browser_selected = (isinstance(browser_id, str) and browser_id.startswith('browser-')
+                        and browser_id in online and browser_id in selected)
+    owner = output['output_owner'] if output['playback_output'] == 'phone' else ''
+    if not owner and browser_selected and not _now_playing.get('playing'):
+        owner = browser_id
+    playing = False
+    if owner in online and not output['handoff_pending']:
+        try:
+            # The new token rejects old queue reports and makes the existing
+            # renderer hydrate the final Jam queue via normal handoff polling.
+            _playback_output.select_idle_phone(owner, output['output_token'])
+            playing = bool(track and playback['playing'] and owner in selected)
+        except OutputConflict:
+            pass
+
+    _now_playing.pop('_playback_error_event', None)
+    _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True,
+        video_id=track.get('video_id', ''), title=track.get('title', ''),
+        artist=track.get('artist', ''), artists=track.get('artists', []),
+        thumbnail=track.get('thumbnail', ''), duration_ms=track.get('duration_ms', 0),
+        playing=playing, playback_confirmed=not playing, playback_processing=playing,
+        playback_instance=None, playback_error=None, updated_at=time.time(),
+        playback_revision=int(_now_playing.get('playback_revision', 0)) + 1)
+    _reset_progress(playback['position_ms'])
+    _bump_playback_generation()
+
+
 @app.route("/alexa/jam/stop/", methods=["POST"])
 def jam_stop():
-    """Revoke the jam. Every guest's next request 401s and their SSE stream
-    closes on its next tick — revocation is effectively immediate."""
+    """Revoke the invite and hand the final playback state back to the host."""
     if _jam_membership():
         return jsonify(error='Only the host can end this Jam.'), 403
     token = _jam_active_token(_jam_identity_id())
     if token:
+        body = request.get_json(silent=True)
+        browser_id = body.get('device_id') if isinstance(body, dict) else None
         with _np_lock:
-            _now_playing['_jam_keep_playing_room'] = token
-            if _now_playing.get('_jam_driver_room') == token:
-                _now_playing.pop('_jam_driver_room', None)
-    _jam_close_all(_jam_identity_id())
-    return jsonify({'ok': True, 'active': False, 'keep_playing': True})
+            try:
+                playback = _jam_rooms.transact(token, close=True)
+            except PermissionError:
+                return jsonify(ok=True, active=False, keep_playing=True)
+            except JamConflict:
+                # An old invite can exist without a playback record.
+                _jam_purge_token(token)
+                return jsonify(ok=True, active=False, keep_playing=True)
+            _restore_jam_playback(token, playback, browser_id)
+        _jam_cache().pop(token, None)
+        _jam_prune_records()
+        _notify_sse()
+    return jsonify(ok=True, active=False, keep_playing=True)
 
 
 @app.route("/alexa/jam/status/", methods=["GET"])
@@ -8309,7 +8377,7 @@ def jam_room_page():
     token, member = _jam_access_token()
     if not token:
         return _no_store(app.make_response((_JAM_ENDED_HTML, 410)))
-    return _no_store(app.make_response(render_template('jam_room.html', signed_in=_logged_in(), invite_path='/jam-invite/' + token)))
+    return _no_store(redirect('/?jam=1'))
 
 
 @app.route('/api/jam/audio/<video_id>', methods=['GET', 'HEAD'])
@@ -12281,7 +12349,9 @@ def armed_play():
 @app.route("/alexa/search/", methods=["GET"])
 def alexa_search():
     """Categorized search results for the web remote's filter tabs."""
-    query = (request.args.get("q") or "").strip()
+    import unicodedata
+
+    query = " ".join(unicodedata.normalize("NFKC", request.args.get("q") or "").split())
     if not query:
         return error_response('missing required parameter "q"', 400)
 
@@ -12415,39 +12485,58 @@ def alexa_search():
     def _has_results(results):
         return any(results[category] for category in ('songs', 'artists', 'albums', 'playlists'))
 
+    def _words(value):
+        value = unicodedata.normalize('NFKC', str(value or '')).casefold()
+        return ''.join(char if char.isalnum() or unicodedata.category(char).startswith('M')
+                       else ' ' for char in value).split()
+
+    def _title_words(value):
+        # Drop distribution credits while keeping recording labels such as
+        # "live", "cover" and "remix", which can describe a different track.
+        pattern = r'\s*[\[(]\s*(?:from\s+[^)\]]+|official\s+(?:music\s+)?(?:video|audio)|lyric(?:s|\s+video)?)[)\]]\s*$'
+        title = re.sub(pattern, '', str(value or ''), flags=re.I)
+        return _words(title)
+
+    query_tokens = _words(query)
+    query_terms = set(query_tokens) - {'by'}
+    query_key = ''.join(query_tokens)
+
+    def _relevance(item):
+        title = item.get('title') or item.get('name')
+        title_tokens = _title_words(title)
+        title_key = ''.join(title_tokens)
+        credits = [credit.get('name') for credit in item.get('artists') or [] if isinstance(credit, dict)]
+        if isinstance(item.get('artist'), str):
+            credits.append(item['artist'])
+        credit_tokens = [_words(credit) for credit in credits if credit]
+        artist_keys = {''.join(artist) for artist in credit_tokens if artist}
+        title_artist = any(query_key in (title_key + artist, title_key + 'by' + artist,
+                                        artist + title_key) for artist in artist_keys)
+        # A title-and-artist match outranks a cover with only the title.
+        exact = 3 if title_key and title_artist else 2 if title_key and title_key == query_key else 0
+        raw_title = _words(title)
+        title_terms = set(title_tokens)
+        all_terms = set(raw_title)
+        for artist in credit_tokens:
+            all_terms.update(artist)
+        return exact, len(query_terms & all_terms), len(query_terms & title_terms)
+
     def _activity_signals():
-        """Build lightweight local preference signals for search ranking."""
-        history = []
-        liked = []
-
-        video_scores, artist_scores = {}, collections.defaultdict(float)
-        for position, track in enumerate(history):
-            weight = max(1.0, 12.0 - position * 0.15) + min(float(track.get('play_count') or 1), 10.0)
-            video_id = track.get('video_id') or ''
-            if video_id:
-                video_scores[video_id] = max(video_scores.get(video_id, 0), weight)
-            for artist in re.split(r',|\s+and\s+|\s*&\s*', track.get('artist') or '', flags=re.I):
-                if artist.strip():
-                    artist_scores[artist.strip().casefold()] += weight
-        for track in liked:
-            video_id = track.get('video_id') or ''
-            if video_id:
-                video_scores[video_id] = video_scores.get(video_id, 0) + 25.0
-            for artist in re.split(r',|\s+and\s+|\s*&\s*', track.get('artist') or '', flags=re.I):
-                if artist.strip():
-                    artist_scores[artist.strip().casefold()] += 25.0
-        return video_scores, artist_scores
-
-    def _personalize(items, video_scores, artist_scores):
-        # Stable sort preserves YouTube Music relevance whenever activity gives
-        # two results the same score.
-        def score(item):
-            total = video_scores.get(item.get('video_id') or item.get('videoId') or '', 0)
-            primary_name = item.get('artist') or (item.get('name') if item.get('resultType') in (None, 'artist') else '') or ''
-            names = [primary_name] + [a.get('name') or '' for a in item.get('artists') or []]
-            total += sum(artist_scores.get(name.casefold(), 0) for name in names if name)
-            return total
-        return sorted(items, key=score, reverse=True)
+        """Use only existing, account-scoped signals without provider calls."""
+        if not _logged_in() or _jam_guest():
+            return set(), set()
+        identity = _current_identity()
+        cutoff = time.time() - 86400
+        with _listen_pushed_lock:
+            recent = {video for (account, video), played in _listen_pushed.items()
+                      if account == identity and played > cutoff}
+        liked = _liked_cache(identity).snapshot()
+        for video, value, _ in _local_library().rows('like'):
+            if value.get('rating') == 'LIKE':
+                liked.add(video)
+            else:
+                liked.discard(video)
+        return liked, recent
 
     ytmusic = YTMusic()
 
@@ -12488,10 +12577,13 @@ def alexa_search():
     # Mixed search may return only artists/albums or music videos. Fetch the
     # audio category only when it is absent; keep successful mixed results if
     # this optional request fails rather than blanking the Search page.
-    if (not any(item.get('resultType') == 'song' for item in all_raw) or
+    named_query = re.search(r'\s+by\s+', query, flags=re.I)
+    missing_named_track = named_query and not any(_relevance(item)[0] >= 2 for item in results['songs'])
+    if (not any(item.get('resultType') == 'song' for item in all_raw) or missing_named_track or
             any(item.get('category') == 'Top result' and item.get('resultType') in ('video', 'playlist') for item in all_raw)):
         try:
-            audio_raw = ytmusic.search(query=query, filter='songs',
+            audio_query = re.sub(r'\s+by\s+', ' ', query, count=1, flags=re.I) if missing_named_track else query
+            audio_raw = ytmusic.search(query=audio_query, filter='songs',
                                       ignore_spelling=False, limit=40) or []
             results['songs'] = _collect_songs([audio_raw, all_raw])
         except Exception as exc:
@@ -12532,51 +12624,48 @@ def alexa_search():
         return cleaned
 
     results['all'] = [_clean_all_item(item) for item in all_raw]
-    # A video-only regional release can match both the requested title and
-    # artist while the songs filter returns unrelated catalog audio. Keep
-    # exact query coverage ahead of the provider/category preference.
-    query_words = set(re.findall(r'[^\W_]+', query.casefold())) - {'by'}
-
-    def query_coverage(item):
-        names = ' '.join(str(artist.get('name') or '') for artist in item.get('artists') or [])
-        text = ' '.join((str(item.get('title') or ''), str(item.get('artist') or ''), names))
-        words = set(re.findall(r'[^\W_]+', text.casefold()))
-        # KU LO SA / KULO SA / KULOSA are equivalent title spellings.
-        # Preserve marks in non-Latin scripts and do not promote partial words.
-        import unicodedata
-        def compact(value):
-            return ''.join(ch for ch in unicodedata.normalize('NFKC', value).casefold()
-                           if ch.isalnum() or unicodedata.category(ch).startswith('M'))
-        compact_query = compact(query)
-        compact_title = compact(str(item.get('title') or ''))
-        if len(compact_query) >= 4 and compact_query == compact_title:
-            return 2
-        return len(query_words & words) / max(1, len(query_words))
-
-    results['songs'].sort(key=query_coverage, reverse=True)
-
-    # Unfiltered "Top result" entries occasionally omit their artist credit
-    # even though the filtered songs response contains the same track with
-    # complete metadata. Join that credit back in for the hero card.
-    songs_by_video = {song.get('video_id'): song for song in results['songs'] if song.get('video_id')}
-    songs_by_title = {(song.get('title') or '').casefold(): song for song in results['songs'] if song.get('title')}
+    # Only transfer missing credits between results with the same recording ID.
+    songs_by_video = {song['video_id']: song for song in results['songs']}
     for item in results['all']:
         if item.get('resultType') not in ('song', 'video') or item.get('artist') or item.get('artists'):
             continue
-        match = songs_by_video.get(item.get('videoId')) or songs_by_title.get((item.get('title') or '').casefold())
+        match = songs_by_video.get(item.get('videoId'))
         if match:
             item['artist'] = match.get('artist') or ''
             item['channelId'] = match.get('channelId') or ''
+
     try:
-        video_scores, artist_scores = _activity_signals()
-        for category in ('songs', 'artists', 'albums'):
-            results[category] = _personalize(results[category], video_scores, artist_scores)
-        results['all'] = _personalize(results['all'], video_scores, artist_scores)
+        liked, recent = _activity_signals()
     except Exception:
-        # Search must remain available even if local activity storage is
-        # temporarily unreadable.
-        logger.exception('search personalization failed')
-    return jsonify(results)
+        liked, recent = set(), set()
+        logger.debug('Search preferences unavailable', exc_info=True)
+
+    def _rank(item):
+        video = item.get('video_id') or item.get('videoId')
+        return (*_relevance(item), video in liked, video in recent,
+                item.get('resultType') == 'song')
+
+    for category in ('songs', 'artists', 'albums', 'playlists'):
+        results[category].sort(key=_rank, reverse=True)
+
+    # Promote a clear title-and-artist match over the upstream hero. Keep the
+    # mixed result layout intact for artist searches and ambiguous queries.
+    if results['songs']:
+        best = results['songs'][0]
+        mixed = results['all']
+        if _relevance(best)[0] == 3 and (not mixed or _rank(best) > _rank(mixed[0])):
+            video = best['video_id']
+            hero = next((item for item in mixed if item.get('videoId') == video), None)
+            hero = {
+                **(hero or {'resultType': best['resultType'], 'title': best['title'],
+                            'videoId': video, 'thumbnail': best['thumbnail'],
+                            'artist': best['artist'], 'artists': best['artists']}),
+                'category': 'Top result',
+            }
+            results['all'] = [hero, *(item for item in mixed if item.get('videoId') != video)]
+    response = jsonify(results)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 
 
@@ -14305,7 +14394,10 @@ def _render_root_shell():
             remote_username=(mu_user or {}).get('username') or REMOTE_USER,
             is_authenticated=is_auth)))
     if _jam_guest():
-        return redirect('/jam-room/')
+        return _no_store(app.make_response(render_template(
+            'remote.html', asset_v=_STATIC_VERSION,
+            jam_guest=True, remote_username='Jam guest', is_authenticated=False,
+            jam_invite_path='/jam-invite/' + session['jam'])))
     # Keep the stale marker long enough to render an explicit terminal Jam
     # page. Clearing it first used to make a guest refresh land on /login/.
     if session.get('jam'):
@@ -14864,14 +14956,16 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
 
-  // App shell assets: cache-first from the versioned precache. ignoreSearch
-  // lets the ?v= cache-busted URLs the page uses hit the precached copies.
+  // A newer HTML shell can be served before its worker takes control.
+  // Requests for a different version must bypass this worker's asset cache.
   if (PRECACHE.includes(url.pathname)) {
+    if (url.search && url.search !== '?v=' + VERSION) return;
     e.respondWith((async () => {
-      const cached = await caches.match(req, { ignoreSearch: true });
+      const cache = await caches.open(STATIC_CACHE);
+      const cached = await cache.match(url.pathname);
       if (cached) return cached;
       const resp = await fetch(req);
-      if (resp.ok) (await caches.open(STATIC_CACHE)).put(req, resp.clone());
+      if (resp.ok) await cache.put(url.pathname, resp.clone());
       return resp;
     })());
     return;
@@ -14907,8 +15001,8 @@ def _app_shell_asset_paths():
     """Pathnames of the external CSS/JS the shell loads (no ?v= query).
 
     The page references these with ?v=<asset_v>; the service worker precaches
-    the bare pathnames and its fetch handler matches requests with
-    ignoreSearch, so a versioned page request hits the precached copy.
+    bare pathnames. Only unversioned requests and requests for the worker's
+    own version may use that precache.
     """
     paths = []
     for rel in ('css', 'js'):

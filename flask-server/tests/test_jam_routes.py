@@ -15,6 +15,7 @@ from flask import Flask, Response, request, session, jsonify, render_template
 
 import test_jam_rooms as room_tests
 from jam_rooms import JamConflict
+from playback_output import PlaybackOutput
 
 
 class JamRouteTests(unittest.TestCase):
@@ -50,13 +51,15 @@ class JamRouteTests(unittest.TestCase):
             password_change_allowed=lambda *_:True,API_KEY='secret',
             _remote_login_enabled=lambda:True,_alexa_auth_error=Mock(),
             _client_ip=lambda:'192.0.2.1',_rate_limiter=Mock(),logger=Mock())
+        self.ns['_playback_output'] = PlaybackOutput()
+        self.ns['_notify_sse'] = lambda: None
         self.ns['_rate_limiter'].check.return_value=(True,0)
         self.ns['_valid_video_id']=lambda video:isinstance(video,str) and len(video)==11
         self.ns['_serve_youtube_stream']=lambda video:Response(b'fixture audio',mimetype='audio/wav')
         names={'_jam_membership','_jam_identity_id','_jam_token_valid','_jam_purge_token','_jam_active_token',
             '_jam_guest','_jam_prune_records','_jam_request_allowed','_bind_player_identity','require_api_key',
             'jam_join','_jam_access_token','jam_state','jam_presence','jam_control','jam_remove_member',
-            'jam_guest_leave','jam_stop','_jam_close_all','android_asset_links','jam_room_page','jam_audio','_rate_limit_group','_check_rate_limit','_jam_detach_account_output'}
+            'jam_guest_leave','jam_stop','_restore_jam_playback','_jam_close_all','android_asset_links','jam_room_page','jam_audio','_rate_limit_group','_check_rate_limit','_jam_detach_account_output'}
         tree=ast.parse((root/'server.py').read_text())
         nodes=[]
         for node in tree.body:
@@ -104,11 +107,16 @@ class JamRouteTests(unittest.TestCase):
 
     def test_host_ending_room_preserves_host_playback_and_revokes_participant(self):
         self.join(self.alice, 'alice')
-        self.ns['_now_playing'].update(playing=True, video_id='aaaaaaaaaaa', _jam_driver_room='room')
+        first = self.rooms.transact('room')
+        final = self.rooms.transact('room', 'next', {'revision': first['revision'], 'command_id': 'next'})
+        self.ns['_now_playing'].update(playing=True, video_id=final['video_id'],
+                                       _jam_driver_room='room', _jam_driver_entry=final['entry_id'])
         reply = self.host.post('/alexa/jam/stop/', json={}, headers={'Test-User':'host'})
         self.assertEqual(reply.status_code, 200)
         self.assertTrue(reply.json['keep_playing'])
         self.assertTrue(self.ns['_now_playing']['playing'])
+        self.assertEqual(self.ns['_now_playing']['queue_index'], 1)
+        self.assertEqual(self.ns['_now_playing']['queue'], final['queue'])
         self.assertNotIn('_jam_driver_room', self.ns['_now_playing'])
         self.assertEqual(self.ns['_now_playing']['_jam_keep_playing_room'], 'room')
         self.assertFalse(self.alice.get('/api/jam/state/', headers={'Test-User':'alice'}).json['active'])

@@ -41,6 +41,11 @@ class LikedSongsCache:
                     self._value.append(video_id)
                 self._expires = self.clock() + self.ttl
 
+    def snapshot(self):
+        """Return cached likes without loading or waiting on the provider."""
+        with self._lock:
+            return set(self._value or ())
+
     def get(self, load, timeout=12):
         with self._lock:
             if self._value is not None and self.clock() < self._expires:

@@ -4,6 +4,8 @@ import threading
 import time
 import re
 import math
+import json
+import unicodedata
 import requests
 import yaml
 
@@ -110,8 +112,83 @@ def normalize_lyricsfile(raw):
             'lines': lines, 'source': 'LRCLIB'}
 
 
+def _lrclib_request(endpoint, params):
+    with requests.get('https://lrclib.net/api/' + endpoint, params=params,
+                      headers={'User-Agent': 'MusicBox/1.0 (browser synced lyrics)'},
+                      timeout=(2, 4), stream=True) as response:
+        if response.status_code != 200:
+            return None
+        payload = bytearray()
+        for chunk in response.iter_content(16384):
+            payload.extend(chunk)
+            if len(payload) > 262144:
+                return None
+        return json.loads(payload)
+
+
+def _canonical_name(value):
+    return ' '.join(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', value).casefold()))
+
+
+def _clean_title(title):
+    return re.sub(r"\s*[([]\s*from\s+[^)\]]*[)\]]\s*$", '', title, flags=re.I).strip()
+
+
+def _lyric_candidate(result, duration):
+    if not isinstance(result, dict):
+        return None
+    try:
+        recorded_duration = float(result.get('duration') or 0)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(recorded_duration) or abs(recorded_duration - duration) > 5:
+        return None
+    word_synced = normalize_lyricsfile(result.get('lyricsfile')) if result.get('hasWordSync') else None
+    if word_synced:
+        return word_synced
+    raw = result.get('syncedLyrics')
+    timed = []
+    if isinstance(raw, str):
+        for row in raw.splitlines()[:2000]:
+            stamps = list(re.finditer(r'\[(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)\]', row))
+            if not stamps:
+                continue
+            text = row[stamps[-1].end():].strip()
+            if text:
+                for stamp in stamps:
+                    timed.append({'text': text, 'start_time': round((int(stamp[1]) * 60 + float(stamp[2])) * 1000)})
+    normalized = normalize_lyrics({'lyrics': timed or result.get('plainLyrics'), 'source': 'LRCLIB'})
+    offset_match = _LRC_OFFSET.search(raw) if isinstance(raw, str) else None
+    if offset_match:
+        offset = int(offset_match[1])
+        for line in normalized['lines']:
+            line['start_ms'] = max(0, line['start_ms'] + offset)
+            for word in line.get('words', []):
+                word['start_ms'] = max(0, word['start_ms'] + offset)
+    return normalized if normalized['available'] else None
+
+
+def _matching_search_results(rows, title, artists):
+    if not isinstance(rows, list):
+        return
+    title_key = _canonical_name(_clean_title(title))
+    artist_keys = {_canonical_name(artist) for artist in artists}
+    for row in rows[:50]:
+        if not isinstance(row, dict):
+            continue
+        name, artist = row.get('trackName'), row.get('artistName')
+        if not isinstance(name, str) or not isinstance(artist, str):
+            continue
+        if _canonical_name(_clean_title(name)) != title_key:
+            continue
+        credits = {_canonical_name(credit) for credit in re.split(r'[,;&]|\s+(?:and|feat\.?|ft\.?)\s+', artist, flags=re.I)}
+        credits.add(_canonical_name(artist))
+        if artist_keys & credits:
+            yield row
+
+
 def synced_fallback(video, provider, playlist):
-    """Use exact public metadata and duration to avoid matching another recording."""
+    """Find the same recording even when its soundtrack credit differs."""
     try:
         metadata = next((t for t in playlist.get('tracks', [])
                          if isinstance(t, dict) and t.get('videoId') == video), None)
@@ -121,8 +198,11 @@ def synced_fallback(video, provider, playlist):
         if not isinstance(metadata, dict):
             return None
         title = metadata.get('title')
-        artists = metadata.get('artists')
-        artist = metadata.get('author') or (artists[0].get('name') if isinstance(artists, list) and artists and isinstance(artists[0], dict) else '')
+        artists = [artist['name'] for artist in (metadata.get('artists') or [])
+                   if isinstance(artist, dict) and isinstance(artist.get('name'), str) and artist['name'].strip()]
+        author = metadata.get('author')
+        if not artists and isinstance(author, str) and author.strip():
+            artists = [re.sub(r'\s+-\s+Topic$', '', author).strip()]
         duration = metadata.get('lengthSeconds') or metadata.get('duration_seconds')
         clock = metadata.get('length') or metadata.get('duration')
         if not duration and isinstance(clock, str):
@@ -132,46 +212,29 @@ def synced_fallback(video, provider, playlist):
             details = song.get('videoDetails', {}) if isinstance(song, dict) else {}
             duration = details.get('lengthSeconds')
         duration = float(duration or 0)
-        if not title or not artist or not math.isfinite(duration) or duration <= 0:
+        if not isinstance(title, str) or not title.strip() or not artists or not math.isfinite(duration) or duration <= 0:
             return None
-        with requests.get('https://lrclib.net/api/get', params={
-                'track_name':title, 'artist_name':artist, 'duration':round(duration)},
-                headers={'User-Agent':'MusicBox/1.0 (browser synced lyrics)'}, timeout=(2, 4), stream=True) as response:
-            if response.status_code != 200:
-                return None
-            payload = bytearray()
-            for chunk in response.iter_content(16384):
-                payload.extend(chunk)
-                if len(payload) > 262144:
-                    return None
-            import json
-            result = json.loads(payload)
-        if abs(float(result.get('duration') or 0) - duration) > 5:
-            return None
-        word_synced = normalize_lyricsfile(result.get('lyricsfile')) if result.get('hasWordSync') else None
-        if word_synced:
-            return word_synced
-        raw = result.get('syncedLyrics')
-        if not isinstance(raw, str):
-            return None
-        timed = []
-        for row in raw.splitlines()[:2000]:
-            stamps = list(re.finditer(r'\[(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)\]', row))
-            if not stamps:
-                continue
-            text = row[stamps[-1].end():].strip()
-            if text:
-                for stamp in stamps:
-                    timed.append({'text':text, 'start_time':round((int(stamp[1]) * 60 + float(stamp[2])) * 1000)})
-        normalized = normalize_lyrics({'lyrics':timed, 'source':'LRCLIB'})
-        offset_match = _LRC_OFFSET.search(raw)
-        if offset_match:
-            offset = int(offset_match[1])
-            for line in normalized['lines']:
-                line['start_ms'] = max(0, line['start_ms'] + offset)
-                for word in line.get('words', []):
-                    word['start_ms'] = max(0, word['start_ms'] + offset)
-        return normalized if normalized['lines'] else None
+
+        exact = _lyric_candidate(_lrclib_request('get', {
+            'track_name': title, 'artist_name': artists[0], 'duration': round(duration),
+        }), duration)
+        if exact and exact['lines']:
+            return exact
+        try:
+            rows = _lrclib_request('search', {'track_name': _clean_title(title), 'artist_name': artists[0]})
+        except (requests.RequestException, ValueError):
+            return exact
+        matches = _matching_search_results(rows, title, artists)
+        candidates = []
+        for row in matches:
+            candidate = _lyric_candidate(row, duration)
+            if candidate:
+                candidates.append((bool(candidate['lines']), any(line.get('words') for line in candidate['lines']),
+                                   -abs(float(row['duration']) - duration), candidate))
+        if candidates:
+            best = max(candidates, key=lambda candidate: candidate[:3])[-1]
+            return best if best['lines'] or not exact else exact
+        return exact
     except Exception:
         # Optional timing enrichment must never hide usable YouTube lyrics.
         return None
@@ -199,7 +262,10 @@ class BrowserLyrics:
             if cached and cached[0] > self.now() and not refresh:
                 self.entries[key] = cached
                 return cached[1]
-        playlist = provider.get_watch_playlist(videoId=video, limit=1) or {}
+        try:
+            playlist = provider.get_watch_playlist(videoId=video, limit=1) or {}
+        except Exception:
+            playlist = {}
         browse = playlist.get('lyrics')
         result = None
         if browse:
@@ -208,12 +274,15 @@ class BrowserLyrics:
             except Exception:
                 result = None
             if not result or not result.get('lyrics'):
-                result = provider.get_lyrics(browse)
+                try:
+                    result = provider.get_lyrics(browse)
+                except Exception:
+                    result = None
         normalized = normalize_lyrics(result)
         if not any(line.get('words') for line in normalized['lines']):
             fallback = synced_fallback(video, provider, playlist)
             if fallback:
-                if not normalized['lines']:
+                if not normalized['available'] or (fallback['lines'] and not normalized['lines']):
                     normalized = fallback
                 elif _same_line_timing(normalized['lines'], fallback['lines']):
                     for native, alternate in zip(normalized['lines'], fallback['lines']):
