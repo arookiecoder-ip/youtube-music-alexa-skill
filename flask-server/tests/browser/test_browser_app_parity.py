@@ -250,3 +250,42 @@ def test_lyrics_uses_real_playback_clock_seek_and_loading_icon(app_origin):
         assert seeks[-1]['position_ms']==1000
         assert not errors, errors
         browser.close()
+
+
+def test_web_lyrics_and_timer_share_a_monotonic_alexa_correction(app_origin):
+    origin, _ = app_origin
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={'width': 1440, 'height': 900})
+        page.route('**/api/track/AAAAAAAAAAA/lyrics', lambda route: route.fulfill(json={
+            'available': True, 'text': 'Before correction\nCorrected line',
+            'lines': [{'text': 'Before correction', 'start_ms': 0},
+                      {'text': 'Corrected line', 'start_ms': 6500}]}))
+        page.goto(origin + '/home')
+        page.wait_for_function("typeof window.progress?.livePosition === 'function'")
+        page.evaluate("""() => {
+            __appState._currentTrack = {video_id: 'AAAAAAAAAAA', title: 'Test'};
+            __appState._hasTrack = true;
+            __appState._currentVideoId = 'AAAAAAAAAAA';
+            dispatchEvent(new CustomEvent('musicbox:track'));
+            openNowPlayingOverlay();
+        }""")
+        page.locator('#np-tab-lyrics').click()
+        page.evaluate("""() => {
+            window.testPlaybackTime = 10000;
+            Object.defineProperty(performance, 'now', {value: () => window.testPlaybackTime});
+            const originalWallTime = Date.now();
+            progress.resetPending('AAAAAAAAAAA');
+            progress.update({video_id:'AAAAAAAAAAA', title:'Test', playback_output:'alexa',
+                playing:true, playback_confirmed:true, playback_processing:false,
+                position_ms:5000, duration_ms:200000, started_at:originalWallTime / 1000,
+                clock_adjustment_ms:-800, clock_adjustment_duration_ms:4000});
+            Date.now = () => originalWallTime + 3600000;
+            window.testPlaybackTime += 1600;
+        }""")
+        assert page.evaluate('progress.livePosition()') == 6280
+        expect(page.locator('.np-lyric-line.current')).to_have_text('Before correction')
+        page.evaluate('window.testPlaybackTime += 500')
+        assert page.evaluate('progress.livePosition()') == 6680
+        expect(page.locator('.np-lyric-line.current')).to_have_text('Corrected line')
+        browser.close()

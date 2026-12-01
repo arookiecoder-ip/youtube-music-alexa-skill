@@ -102,8 +102,37 @@ class BrowserLyricsTests(TestCase):
         response.__enter__.return_value = response
         response.iter_content.return_value = [json.dumps({
             'duration': 180, 'hasWordSync': True,
-            'lyricsfile': "lines:\n- text: Hello world\n  start_ms: 1000\n  words:\n  - text: 'Hello '\n    start_ms: 1000\n  - text: world\n    start_ms: 1500\n",
+            'lyricsfile': "lines:\n- text: Hello world\n  start_ms: 1250\n  words:\n  - text: 'Hello '\n    start_ms: 1250\n  - text: world\n    start_ms: 1750\n",
         }).encode()]
         with mock.patch('browser_lyrics.requests.get', return_value=response):
             result = BrowserLyrics().get('alice', 'AAAAAAAAAAA', provider)
+        self.assertEqual(result['lines'][0]['start_ms'], 1000)
         self.assertEqual(result['lines'][0]['words'][1]['start_ms'], 1500)
+
+    def test_lrc_offset_applies_to_every_line_and_word(self):
+        import json
+        provider = mock.Mock()
+        provider.get_watch_playlist.return_value = {'tracks': [
+            {'videoId': 'AAAAAAAAAAA', 'title': 'Song', 'artists': [{'name': 'Artist'}], 'length': '3:00'}
+        ]}
+        response = mock.MagicMock(status_code=200)
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [json.dumps({
+            'duration': 180,
+            'syncedLyrics': '[offset:-900]\n[00:00.50]<00:00.50>Hello <00:01.20>world\n[00:03.50]Later',
+        }).encode()]
+        with mock.patch('browser_lyrics.requests.get', return_value=response):
+            first, second = BrowserLyrics().get('alice', 'AAAAAAAAAAA', provider)['lines']
+        self.assertEqual(first['start_ms'], 0)
+        self.assertEqual([word['start_ms'] for word in first['words']], [0, 300])
+        self.assertEqual(second['start_ms'], 2600)
+
+    def test_late_alternate_word_cues_do_not_replace_exact_video_timing(self):
+        provider = mock.Mock()
+        provider.get_watch_playlist.return_value = {'lyrics': 'browse'}
+        provider.get_lyrics.return_value = {'lyrics': [{'text': 'Hello world', 'start_time': 1000}]}
+        alternate = {'lines': [{'text': 'Hello world', 'start_ms': 2600,
+                                'words': [{'text': 'Hello world', 'start_ms': 2600}]}]}
+        with mock.patch('browser_lyrics.synced_fallback', return_value=alternate):
+            result = BrowserLyrics().get('alice', 'AAAAAAAAAAA', provider)
+        self.assertEqual(result['lines'], [{'text': 'Hello world', 'start_ms': 1000}])

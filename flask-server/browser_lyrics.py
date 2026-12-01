@@ -9,6 +9,7 @@ import yaml
 
 
 _WORD_CUE = re.compile(r'<(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)>')
+_LRC_OFFSET = re.compile(r'^\s*\[offset:\s*([+-]?\d{1,7})\s*\]\s*$', re.I | re.M)
 
 
 def split_word_cues(text, line_start):
@@ -163,10 +164,26 @@ def synced_fallback(video, provider, playlist):
                 for stamp in stamps:
                     timed.append({'text':text, 'start_time':round((int(stamp[1]) * 60 + float(stamp[2])) * 1000)})
         normalized = normalize_lyrics({'lyrics':timed, 'source':'LRCLIB'})
+        offset_match = _LRC_OFFSET.search(raw)
+        if offset_match:
+            offset = int(offset_match[1])
+            for line in normalized['lines']:
+                line['start_ms'] = max(0, line['start_ms'] + offset)
+                for word in line.get('words', []):
+                    word['start_ms'] = max(0, word['start_ms'] + offset)
         return normalized if normalized['lines'] else None
     except Exception:
         # Optional timing enrichment must never hide usable YouTube lyrics.
         return None
+
+
+def _same_line_timing(native, alternate):
+    """Keep recording-specific timings if the alternate has different cues."""
+    if len(native) != len(alternate):
+        return False
+    return all(' '.join(left['text'].casefold().split()) == ' '.join(right['text'].casefold().split())
+               and abs(left['start_ms'] - right['start_ms']) <= 750
+               for left, right in zip(native, alternate))
 
 
 class BrowserLyrics:
@@ -195,8 +212,16 @@ class BrowserLyrics:
         normalized = normalize_lyrics(result)
         if not any(line.get('words') for line in normalized['lines']):
             fallback = synced_fallback(video, provider, playlist)
-            if fallback and (not normalized['lines'] or any(line.get('words') for line in fallback['lines'])):
-                normalized = fallback
+            if fallback:
+                if not normalized['lines']:
+                    normalized = fallback
+                elif _same_line_timing(normalized['lines'], fallback['lines']):
+                    for native, alternate in zip(normalized['lines'], fallback['lines']):
+                        if alternate.get('words'):
+                            shift = native['start_ms'] - alternate['start_ms']
+                            native['words'] = [
+                                dict(word, start_ms=word['start_ms'] + shift) for word in alternate['words']
+                            ]
         with self.lock:
             self.entries[key] = (self.now() + (3600 if normalized['lines'] else 60), normalized)
             while len(self.entries) > self.limit:

@@ -661,7 +661,7 @@ const progress = window.progress = (function () {
 
   let durationMs = 0;
   let positionMs = 0;    // anchor position (ms into the track)
-  let anchorClientMs = 0;// client Date.now() when positionMs was captured
+  let anchorClientMs = null; // monotonic browser time when positionMs was captured
   let clockAdjustmentMs = 0;
   let clockAdjustmentDurationMs = 0;
   let lastServerAnchor = 0; // server started_at of the last update (change detector)
@@ -758,8 +758,8 @@ const progress = window.progress = (function () {
     // wall-clock time advance the timer.
     if (awaitingStart) return Math.max(0, positionMs);
     let p = positionMs;
-    if (playing && anchorClientMs) {
-      const elapsed = Math.max(0, Date.now() - anchorClientMs);
+    if (playing && anchorClientMs !== null) {
+      const elapsed = Math.max(0, performance.now() - anchorClientMs);
       p += elapsed;
       if (clockAdjustmentDurationMs > 0) {
         p += clockAdjustmentMs * Math.min(elapsed / clockAdjustmentDurationMs, 1);
@@ -767,6 +767,15 @@ const progress = window.progress = (function () {
     }
     if (durationMs) p = Math.min(p, durationMs);
     return Math.max(0, p);
+  }
+
+  function anchorFromSnapshot(np) {
+    positionMs = Number(np.position_ms) || 0;
+    anchorClientMs = performance.now();
+    const echoPlaying = np.playback_output === 'alexa' && np.playing === true &&
+      np.playback_confirmed === true && !np.playback_processing && !np.handoff_pending;
+    clockAdjustmentMs = echoPlaying ? Math.max(-1200, Math.min(1200, Number(np.clock_adjustment_ms) || 0)) : 0;
+    clockAdjustmentDurationMs = echoPlaying ? Math.max(0, Math.min(4000, Number(np.clock_adjustment_duration_ms) || 0)) : 0;
   }
 
   function paint() {
@@ -872,7 +881,7 @@ const progress = window.progress = (function () {
       clearTimeout(playPendingTimer);
       durationMs = 0;
       positionMs = 0;
-      anchorClientMs = 0;
+      anchorClientMs = null;
       clockAdjustmentDurationMs = 0;
       lastServerAnchor = 0;
       playing = false;
@@ -912,10 +921,7 @@ const progress = window.progress = (function () {
       pendingSince = 0;
       // Force-anchor to the server's position right now to avoid using a stale
       // anchor from pre-playback SSE updates.
-      positionMs = Number(np.position_ms) || 0;
-      anchorClientMs = Date.now();
-      clockAdjustmentMs = Number(np.clock_adjustment_ms) || 0;
-      clockAdjustmentDurationMs = Number(np.clock_adjustment_duration_ms) || 0;
+      anchorFromSnapshot(np);
       lastServerAnchor = Number(np.started_at) || 0;
     }
     // Re-anchor to the server's reported position when it sends a new anchor
@@ -924,7 +930,7 @@ const progress = window.progress = (function () {
     // and skip while still awaiting the real start so we don't snap to a stale
     // server position for the previous track.
     const serverAnchor = Number(np.started_at) || 0;
-    if (!dragging && !awaitingStart && (serverAnchor !== lastServerAnchor || !anchorClientMs)) {
+    if (!dragging && !awaitingStart && (serverAnchor !== lastServerAnchor || anchorClientMs === null)) {
       const serverPos = Number(np.position_ms) || 0;
       if (Date.now() < localSeekUntil && Math.abs(serverPos - livePosition()) > 3000) {
         // Stale pre-seek snapshot: consume the anchor but keep our position,
@@ -935,10 +941,7 @@ const progress = window.progress = (function () {
         seekPending = false;
         clearTimeout(seekPendingTimer);
         lastServerAnchor = serverAnchor;
-        positionMs = serverPos;
-        anchorClientMs = Date.now();
-        clockAdjustmentMs = Number(np.clock_adjustment_ms) || 0;
-        clockAdjustmentDurationMs = Number(np.clock_adjustment_duration_ms) || 0;
+        anchorFromSnapshot(np);
       }
     }
     if (playPending && isConfirmed && np.playing) {
@@ -992,7 +995,7 @@ const progress = window.progress = (function () {
     localSeekUntil = 0;
     durationMs = 0;
     positionMs = 0;
-    anchorClientMs = Date.now();
+    anchorClientMs = performance.now();
     clockAdjustmentDurationMs = 0;
     lastServerAnchor = 0;
     playing = false;
@@ -1075,7 +1078,7 @@ const progress = window.progress = (function () {
     // alexa_seek). syncLoop() naturally stops the RAF loop since `playing`
     // is now false, so livePosition() just returns the frozen target.
     positionMs = target;
-    anchorClientMs = Date.now();
+    anchorClientMs = performance.now();
     clockAdjustmentDurationMs = 0;
     const browserSeek = String(deviceEl.value).startsWith('mobile:');
     if (!browserSeek) playing = false;

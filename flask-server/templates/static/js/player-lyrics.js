@@ -191,7 +191,8 @@
   function tick(seekPosition) {
     if (!selected || document.hidden || !data?.lines?.length) return;
     const local = window.browserPlayback;
-    const position = seekPosition ?? (local?.owns() ? local.audio.currentTime * 1000 : window.progress?.livePosition ? window.progress.livePosition() : Number($('progress-track')?.getAttribute('aria-valuenow') || 0) * 1000);
+    const position = seekPosition ?? (local?.owns() ? local.audio.currentTime * 1000 : window.progress?.livePosition?.());
+    if (!Number.isFinite(position)) return;
     if (seekSelection && !seekSelection.pending &&
         (Math.abs(position - seekSelection.position) < 500 || performance.now() >= seekSelection.expires)) {
       seekSelection.confirmed = true;
