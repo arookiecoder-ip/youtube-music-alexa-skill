@@ -19,6 +19,48 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def decision(self, **extra):
         return self.client.get('/next_track/', query_string=dict(after='A', token='0|A|attempt', protocol='2', key=server.API_KEY, **extra)).json
 
+    def test_receiver_clock_corrects_first_byte_estimate_and_rejects_stale_samples(self):
+        token = '0|A|i989680'
+        server._now_playing.update(alexa_token=token, started_at=96, position_ms=0,
+            playback_processing=False, alexa_event_at=0)
+        with mock.patch.object(server.time, 'time', return_value=100):
+            corrected = server._correct_alexa_clock_locked(self.output, token, self.SERIAL, 0, 99, force=True)
+            self.assertTrue(corrected)
+            self.assertEqual(server._computed_position_ms(), 1000)
+            self.assertFalse(server._correct_alexa_clock_locked(self.output, token, self.SERIAL, 0, 99, force=True))
+            self.assertFalse(server._correct_alexa_clock_locked(self.output, token, 'other-echo', 0, 100))
+            self.assertFalse(server._correct_alexa_clock_locked(self.output, 'next-track', self.SERIAL, 0, 100))
+            self.output['playback_output'] = 'phone'
+            self.assertFalse(server._correct_alexa_clock_locked(self.output, token, self.SERIAL, 0, 100))
+
+    def test_near_finish_sample_updates_current_clock_without_changing_queue_decision(self):
+        from datetime import datetime, timezone
+        self.decision()
+        token = '0|A|attempt'
+        server._now_playing.update(alexa_token=token, started_at=0, position_ms=1000,
+            playback_processing=False, alexa_event_at=0)
+        with mock.patch.object(server.time, 'time', return_value=100), mock.patch.object(server, '_notify_sse'):
+            self.assertTrue(server._correct_alexa_clock_locked(self.output, token, self.SERIAL, 0, 98, force=True))
+            when = datetime.fromtimestamp(99, tz=timezone.utc).isoformat()
+            before = self.decision()
+            after = self.decision(sample_at=when, sample_offset_ms=120000)
+            self.assertEqual(before['decision_id'], after['decision_id'])
+            self.assertEqual(server._computed_position_ms(), 121000)
+            server._now_playing.update(alexa_intent_at=100, position_ms=50000, started_at=100)
+            self.decision(sample_at=when, sample_offset_ms=120000)
+            self.assertEqual(server._computed_position_ms(), 50000)
+
+    def test_small_clock_correction_is_continuous_and_preserves_transport_confirmation(self):
+        token = '0|A|i989680'
+        server._now_playing.update(alexa_token=token, started_at=96, position_ms=0,
+            playback_processing=False, alexa_event_at=0)
+        with mock.patch.object(server.time, 'time', return_value=100):
+            self.assertTrue(server._correct_alexa_clock_locked(self.output, token, self.SERIAL, 3200, 100))
+            self.assertEqual(server._computed_position_ms(100), 4000)
+            self.assertEqual(server._computed_position_ms(102), 5600)
+            self.assertEqual(server._computed_position_ms(104), 7200)
+            self.assertEqual(server._alexa_clock_update()[3], 96)
+
     def test_decision_valid_until_queue_changes(self):
         decision = self.decision()
         self.assertEqual(decision['track']['video_id'], 'B')

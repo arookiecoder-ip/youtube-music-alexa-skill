@@ -760,11 +760,17 @@ class Api:
         if not after_video_id:
             return None, None
         Attributes.get_playback_info(handler_input).pop('next_decision', None)
-        response_json, error = Api._get_json(
-            handler_input, 'next_track', {
-                'after': after_video_id, 'protocol': '2',
-                'token': Attributes.get_playback_info(handler_input).get('current_token') or '',
-                'loop': '1' if Attributes.get_playback_setting(handler_input).get('loop') else '0'})
+        token = Attributes.get_playback_info(handler_input).get('current_token') or ''
+        params = {'after': after_video_id, 'protocol': '2', 'token': token,
+                  'loop': '1' if Attributes.get_playback_setting(handler_input).get('loop') else '0'}
+        request = getattr(handler_input.request_envelope, 'request', None)
+        if (getattr(request, 'object_type', None) == 'AudioPlayer.PlaybackNearlyFinished'
+                and token and getattr(request, 'token', None) == token):
+            timestamp = getattr(request, 'timestamp', None)
+            offset = getattr(request, 'offset_in_milliseconds', None)
+            if timestamp is not None and offset is not None:
+                params.update(sample_at=timestamp.isoformat(), sample_offset_ms=offset)
+        response_json, error = Api._get_json(handler_input, 'next_track', params)
         if error:
             return None, error
         try:

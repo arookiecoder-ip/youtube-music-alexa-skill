@@ -662,6 +662,8 @@ const progress = window.progress = (function () {
   let durationMs = 0;
   let positionMs = 0;    // anchor position (ms into the track)
   let anchorClientMs = 0;// client Date.now() when positionMs was captured
+  let clockAdjustmentMs = 0;
+  let clockAdjustmentDurationMs = 0;
   let lastServerAnchor = 0; // server started_at of the last update (change detector)
   let playing = false;
   let pausePending = false;
@@ -757,7 +759,11 @@ const progress = window.progress = (function () {
     if (awaitingStart) return Math.max(0, positionMs);
     let p = positionMs;
     if (playing && anchorClientMs) {
-      p += Date.now() - anchorClientMs;
+      const elapsed = Math.max(0, Date.now() - anchorClientMs);
+      p += elapsed;
+      if (clockAdjustmentDurationMs > 0) {
+        p += clockAdjustmentMs * Math.min(elapsed / clockAdjustmentDurationMs, 1);
+      }
     }
     if (durationMs) p = Math.min(p, durationMs);
     return Math.max(0, p);
@@ -867,6 +873,7 @@ const progress = window.progress = (function () {
       durationMs = 0;
       positionMs = 0;
       anchorClientMs = 0;
+      clockAdjustmentDurationMs = 0;
       lastServerAnchor = 0;
       playing = false;
       syncProcessingVisuals();
@@ -907,6 +914,8 @@ const progress = window.progress = (function () {
       // anchor from pre-playback SSE updates.
       positionMs = Number(np.position_ms) || 0;
       anchorClientMs = Date.now();
+      clockAdjustmentMs = Number(np.clock_adjustment_ms) || 0;
+      clockAdjustmentDurationMs = Number(np.clock_adjustment_duration_ms) || 0;
       lastServerAnchor = Number(np.started_at) || 0;
     }
     // Re-anchor to the server's reported position when it sends a new anchor
@@ -928,6 +937,8 @@ const progress = window.progress = (function () {
         lastServerAnchor = serverAnchor;
         positionMs = serverPos;
         anchorClientMs = Date.now();
+        clockAdjustmentMs = Number(np.clock_adjustment_ms) || 0;
+        clockAdjustmentDurationMs = Number(np.clock_adjustment_duration_ms) || 0;
       }
     }
     if (playPending && isConfirmed && np.playing) {
@@ -982,6 +993,7 @@ const progress = window.progress = (function () {
     durationMs = 0;
     positionMs = 0;
     anchorClientMs = Date.now();
+    clockAdjustmentDurationMs = 0;
     lastServerAnchor = 0;
     playing = false;
     pausePending = false;
@@ -1064,6 +1076,7 @@ const progress = window.progress = (function () {
     // is now false, so livePosition() just returns the frozen target.
     positionMs = target;
     anchorClientMs = Date.now();
+    clockAdjustmentDurationMs = 0;
     const browserSeek = String(deviceEl.value).startsWith('mobile:');
     if (!browserSeek) playing = false;
     seekPending = !browserSeek;

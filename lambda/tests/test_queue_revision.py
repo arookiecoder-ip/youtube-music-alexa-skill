@@ -1,5 +1,6 @@
 """Race and resume regressions against the real controller with SDK test doubles."""
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 from test_resume_armed_play import player, _make_handler_input, _user_attr, _raw, _node, _armed, _played_stream
 
@@ -24,6 +25,20 @@ class QueueRevisionTests(unittest.TestCase):
         info = player.Attributes.get_playback_info(hi)
         info['next_decision'] = dict(authoritative=True, permitted=True, decision_id='decision')
         return (player.player_models.Metadata(**_raw(video)) if video else None), None
+
+    def test_near_finish_passes_matching_receiver_sample_on_existing_queue_request(self):
+        hi, info = self.handler()
+        timestamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        hi.request_envelope.request = _node(object_type='AudioPlayer.PlaybackNearlyFinished',
+            token=info['current_token'], timestamp=timestamp, offset_in_milliseconds=125000)
+        with mock.patch.object(player.Api, '_get_json', return_value=({'track': None}, None)) as fetch:
+            player.Api.next_track(hi, 'A')
+            params = fetch.call_args.args[2]
+            self.assertEqual(params['sample_at'], timestamp.isoformat())
+            self.assertEqual(params['sample_offset_ms'], 125000)
+            hi.request_envelope.request.token = 'old-stream'
+            player.Api.next_track(hi, 'A')
+            self.assertNotIn('sample_at', fetch.call_args.args[2])
 
     def test_same_song_resume_uses_latest_offset_and_cached_url(self):
         hi, info = self.handler()

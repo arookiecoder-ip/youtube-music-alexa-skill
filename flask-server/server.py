@@ -3386,6 +3386,8 @@ def _np_snapshot(serial=None, retain_errors=False):
         _reset_progress(_computed_position_ms())
         s.update(playing=False, playback_confirmed=True, playback_processing=False)
     event_epoch, event_revision = playback_events.version() if 'playback_events' in globals() else ('', 0)
+    adjustment, remaining = _alexa_clock_adjustment(now) if output['playback_output'] == 'alexa' else (0, 0)
+    clock = _alexa_clock_update() if output['playback_output'] == 'alexa' else None
     return {
         **output,
         'event_epoch': event_epoch, 'event_revision': event_revision,
@@ -3401,13 +3403,14 @@ def _np_snapshot(serial=None, retain_errors=False):
         'queue_version': _queue_version_locked(),
         'queue_session_id': s.get('queue_session_id', ''),
         'duration_ms': s.get('duration_ms', 0),
-        'position_ms': _computed_position_ms(),
+        'position_ms': _computed_position_ms(now),
+        **({'clock_adjustment_ms': adjustment, 'clock_adjustment_duration_ms': remaining} if adjustment else {}),
         'started_at': now,
         # Raw stored anchor timestamp (set by _reset_progress on each new play/seek).
         # Unlike started_at (normalised to now), this only changes when a new play
         # starts or a seek happens, so the client can use it to detect whether a
         # playback_confirmed snapshot is actually for the current play request.
-        'confirmed_at': s.get('started_at', 0),
+        'confirmed_at': clock[3] if clock else s.get('started_at', 0),
         # Monotonic-per-process state marker used by web clients to reject
         # delayed responses that were already in flight before a new command.
         'state_updated_at': s.get('updated_at', 0),
@@ -3428,20 +3431,90 @@ def _reset_progress(position_ms=0):
     goes through the same lock)."""
     _now_playing['position_ms'] = max(0, int(position_ms or 0))
     _now_playing['started_at'] = time.time()
+    _now_playing.pop('_alexa_clock_adjustment', None)
 
 
-def _computed_position_ms():
+def _alexa_clock_update():
+    correction = _now_playing.get('_alexa_clock_adjustment')
+    if (correction and correction[0] == _now_playing.get('started_at')
+            and correction[1] == _now_playing.get('alexa_token')):
+        return correction
+    return None
+
+
+def _alexa_clock_adjustment(now):
+    correction = _alexa_clock_update()
+    if not correction or not _now_playing.get('playing') or not _now_playing.get('playback_confirmed'):
+        return 0, 0
+    remaining = max(0, 4000 - int(max(0, now - correction[0]) * 1000))
+    return int(correction[2] * remaining / 4000), remaining
+
+
+def _computed_position_ms(now=None):
     """Current playback position in ms, derived from the anchor. While playing,
     it advances with wall-clock; frozen otherwise. Clamped to duration when
     known. Caller must hold _np_lock."""
     pos = int(_now_playing.get('position_ms', 0) or 0)
+    now = time.time() if now is None else now
     if (_now_playing.get('playing') and _now_playing.get('playback_confirmed')
             and _now_playing.get('started_at')):
-        pos += int((time.time() - _now_playing['started_at']) * 1000)
+        pos += int((now - _now_playing['started_at']) * 1000) - _alexa_clock_adjustment(now)[0]
     duration = int(_now_playing.get('duration_ms', 0) or 0)
     if duration:
         pos = min(pos, duration)
     return max(0, pos)
+
+
+def _alexa_sample_position(offset, event_at, now, advancing=True):
+    """Project a fresh receiver sample to this server's snapshot time."""
+    if event_at is None or not -1 <= now - event_at <= 8:
+        return None
+    try:
+        position = int(offset)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if position < 0:
+        return None
+    return position + (int(max(0, now - event_at) * 1000) if advancing else 0)
+
+
+def _correct_alexa_clock_locked(output, token, serial, offset, event_at, force=False):
+    if (output['playback_output'] != 'alexa' or not token or token != _now_playing.get('alexa_token')
+            or (serial and output.get('output_serial') and serial != output['output_serial'])
+            or not _now_playing.get('playing') or not _now_playing.get('playback_confirmed')
+            or _now_playing.get('playback_processing')):
+        return False
+    now = time.time()
+    position = _alexa_sample_position(offset, event_at, now)
+    if position is None:
+        return False
+    intent = float(_now_playing.get('alexa_intent_at') or 0)
+    if event_at < int(intent) or event_at < float(_now_playing.get('alexa_event_at') or 0):
+        return False
+    scope = (output.get('output_epoch'), output.get('output_token'), token, intent)
+    previous = _now_playing.get('_alexa_clock_sample')
+    if not force and (not previous or previous[0] != scope):
+        parts = token.split('|')
+        if len(parts) < 3 or parts[2] != 'i' + format(int(intent * 1000000), 'x'):
+            return False
+    if previous and previous[0] == scope and event_at <= previous[1]:
+        return False
+    duration = int(_now_playing.get('duration_ms') or 0)
+    if duration and position > duration + 1500:
+        return False
+    _now_playing['_alexa_clock_sample'] = (scope, event_at)
+    delta = position - _computed_position_ms(now)
+    if not force and abs(delta) < 350:
+        return False
+    if not force:
+        previous_clock = _alexa_clock_update()
+        confirmed_at = previous_clock[3] if previous_clock else _now_playing.get('started_at', 0)
+        _now_playing['_alexa_clock_adjustment'] = (now, token, delta if abs(delta) <= 1200 else 0, confirmed_at)
+    else:
+        _now_playing.pop('_alexa_clock_adjustment', None)
+    _now_playing.update(position_ms=min(position, duration) if duration else position,
+                        started_at=now, updated_at=now)
+    return True
 
 _alexa_queue_sync_lock = _IdentityLock(_player_registry)
 # One pending timer per identity: a shared timer would let one account's queue
@@ -5933,6 +6006,7 @@ def next_track():
     """
     after = request.args.get("after") or ''
     strict = request.args.get('protocol') == '2'
+    clock_corrected = False
     with _np_lock:
         output = _playback_output.snapshot()
         version = _queue_version_locked()
@@ -5966,6 +6040,13 @@ def next_track():
             if request.args.get('validate'):
                 response['valid'] = permitted and request.args['validate'] == decision_id
             elif permitted:
+                if request.args.get('sample_at'):
+                    try:
+                        sample_at = datetime.fromisoformat(request.args['sample_at'].replace('Z', '+00:00')).timestamp()
+                    except (ValueError, TypeError, OverflowError):
+                        sample_at = None
+                    clock_corrected = _correct_alexa_clock_locked(output, supplied_token, '',
+                        request.args.get('sample_offset_ms'), sample_at)
                 _now_playing['_alexa_pending'] = {
                     'decision_id': decision_id, 'queue_version': version, 'queue_signature': _alexa_queue_signature_locked(),
                     'current_video': after, 'current_index': current_index, 'loop': request.args.get('loop') == '1',
@@ -5981,6 +6062,8 @@ def next_track():
                         _alexa_queue_decisions.popitem(last=False)
             if not permitted:
                 response['track'] = None
+    if clock_corrected:
+        _notify_sse()
     return jsonify(response)
 
 
@@ -10133,9 +10216,11 @@ def _reconcile_buffered_alexa_start(token, offset_ms=0, event_at=None, second_pr
             _now_playing.update(video_id=parts[1], queue_index=target,
                 title=desired.get('title', ''), artist=desired.get('artist', ''),
                 artists=desired.get('artists') or [], thumbnail=desired.get('thumbnail', ''),
-                duration_ms=desired.get('duration_ms', 0), position_ms=max(0, offset_ms),
+                duration_ms=desired.get('duration_ms', 0),
+                position_ms=_alexa_sample_position(offset_ms, event_at, now) or max(0, offset_ms),
                 started_at=now, playing=True, playback_confirmed=True, playback_processing=False,
                 alexa_token=token, updated_at=now, _last_playback_activity_at=now)
+            _correct_alexa_clock_locked(output, token, '', offset_ms, event_at, force=True)
             _now_playing.pop('_alexa_finished_token', None)
             _now_playing['playback_revision'] = int(_now_playing.get('playback_revision', 0)) + 1
             if event_at is not None:
@@ -10385,6 +10470,9 @@ def alexa_state_event():
             _now_playing.pop('_alexa_finished_token', None)
             _now_playing.pop('_alexa_pause_pending', None)
             elapsed_ms = _computed_position_ms()
+            measured = _alexa_sample_position(body.get('offset_in_ms'), event_at, time.time(), advancing=False)
+            if measured is not None and event_token and event_token == _now_playing.get('alexa_token'):
+                elapsed_ms = measured
             stopped_video_id = _now_playing.get('video_id', '')
             stopped_duration_ms = int(_now_playing.get('duration_ms') or 0)
             was_confirmed = bool(_now_playing.get('playback_confirmed'))
@@ -10425,6 +10513,8 @@ def alexa_state_event():
             offset_in_ms = int(body.get('offset_in_ms') or 0)
         except (TypeError, ValueError):
             offset_in_ms = 0
+        projected_start = _alexa_sample_position(body.get('offset_in_ms'), event_at, time.time())
+        start_position = offset_in_ms if projected_start is None else projected_start
         parts = event_token.split('|')
         if len(parts) >= 3 and re.fullmatch(r'i[0-9a-f]{1,20}', parts[2]):
             logger.info('[echo-control-started] revision=%s offset_ms=%d', parts[2], offset_in_ms)
@@ -10570,7 +10660,7 @@ def alexa_state_event():
                                     thumbnail=matched['thumbnail'],
                                     duration_ms=matched.get('duration_ms', 0),
                                     playback_confirmed=True,
-                                    queue_index=i, position_ms=offset_in_ms)
+                                    queue_index=i, position_ms=start_position)
                 if offset_in_ms < 5000:
                     _record_listen(video_id, matched.get('title', ''),
                                    matched.get('artist', ''),
@@ -10592,13 +10682,18 @@ def alexa_state_event():
                 # whose track is missing from the visible queue.
                 _update_now_playing(playing=True, video_id=video_id,
                                     title='', artist='', artists=[], thumbnail='', duration_ms=0,
-                                    position_ms=offset_in_ms,
+                                    position_ms=start_position,
                                     playback_confirmed=True, queue_index=-1)
                 # Record with blank metadata now; _lookup_and_update_np
                 # backfills the real title/artist/thumbnail once it lands.
                 if offset_in_ms < 5000:
                     _record_listen(video_id, '', '', '')
                 _bg_thread(_lookup_and_update_np, args=(video_id,))
+            if projected_start is not None:
+                with _np_lock:
+                    if _now_playing.get('video_id') == video_id:
+                        _correct_alexa_clock_locked(_playback_output.snapshot(), event_token, body.get('serial'),
+                            body.get('offset_in_ms'), event_at, force=True)
             # ---- Auto-skip a stale next track ----
             # The skill's ENQUEUE directive is already sitting in the Echo's
             # AudioPlayer queue when a web reorder lands in the final ~30-40s
@@ -10712,15 +10807,22 @@ def alexa_state_event():
                                      and _now_playing.get('playback_confirmed')
                                      and (_now_playing.get('video_id') == video_id or not video_id))
                 position_matches = abs(_computed_position_ms() - offset_in_ms) < 3000
-                if already_tracking and position_matches:
+                if already_tracking and projected_start is not None and event_token:
+                    redundant_confirmation = not _correct_alexa_clock_locked(
+                        _playback_output.snapshot(), event_token, body.get('serial'),
+                        body.get('offset_in_ms'), event_at, force=True)
+                elif already_tracking and position_matches:
                     redundant_confirmation = True
                 else:
                     redundant_confirmation = False
-                    _reset_progress(offset_in_ms)
+                    _reset_progress(start_position)
                     _now_playing['playing'] = True
                     _now_playing['playback_confirmed'] = True
                     _now_playing['playback_processing'] = False
                     _now_playing['updated_at'] = time.time()
+                    if projected_start is not None:
+                        _correct_alexa_clock_locked(_playback_output.snapshot(), event_token, body.get('serial'),
+                            body.get('offset_in_ms'), event_at, force=True)
             if metadata_changed or not redundant_confirmation:
                 _notify_sse()
             if video_id:
