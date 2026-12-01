@@ -16,6 +16,66 @@ class RouteContractTests(SecondFactorDoorTestBase):
         response=self.client.post('/login/',json={'username':self.user['username'],'password':PLAYER_PASSWORD})
         self.assertEqual(response.status_code,200)
 
+    def test_logout_get_and_untrusted_form_preserve_session(self):
+        self.login_player()
+        with self.client.session_transaction() as session:
+            session['mu_ss_csrf'] = 'account-form-token'
+        self.assertEqual(self.client.get('/logout/').status_code, 200)
+        self.assertEqual(self.client.head('/logout/').status_code, 200)
+        self.assertEqual(self.client.post('/logout/', data={'_csrf': 'invalid'}).status_code, 403)
+        with self.client.session_transaction() as session:
+            self.assertIn('mu_sid', session)
+            csrf = session['mu_ss_csrf']
+        with mock.patch.object(self.server, '_youtube_browser_sessions') as browser:
+            self.assertEqual(self.client.post('/logout/', data={'_csrf': csrf}).status_code, 303)
+        browser.revoke.assert_called_once()
+        with self.client.session_transaction() as session:
+            self.assertNotIn('mu_sid', session)
+
+    def test_json_logout_remains_available_to_android(self):
+        self.login_player()
+        with mock.patch.object(self.server, '_youtube_browser_sessions') as browser:
+            self.assertEqual(self.client.post('/logout/', json={}).status_code, 200)
+        browser.revoke.assert_called_once()
+        with self.client.session_transaction() as session:
+            self.assertNotIn('mu_sid', session)
+
+    def test_player_logout_revokes_the_admin_session(self):
+        self.assertEqual(self.admin_step1('owner', self.admin_password).status_code, 302)
+        with self.admin_client.session_transaction() as admin_state:
+            sid = admin_state['mu_sid']
+        with self.client.session_transaction() as player_state:
+            player_state.update(admin_state)
+        other_sid = self.accounts.create_session(self.owner, '127.0.0.1', 'other device')
+
+        with mock.patch.object(self.server, '_ytmusic_is_authenticated', return_value=False):
+            player = self.client.get('/home')
+        self.assertEqual(player.status_code, 200)
+        self.assertIn(b'id="player-signout"', player.data)
+        with mock.patch.object(self.server, '_youtube_browser_sessions'):
+            self.assertEqual(self.client.post('/logout/', json={}).json, {'ok': True})
+
+        self.assertIsNone(self.accounts.validate_session(sid)[1])
+        self.assertIn('/admin/login/', self.admin_client.get('/admin/').headers['Location'])
+        self.assertIsNotNone(self.accounts.validate_session(other_sid)[1])
+        self.assertEqual(self.client.get('/login/').status_code, 200)
+
+    def test_player_logout_everywhere_revokes_other_account_sessions(self):
+        self.login_player()
+        other_sid = self.accounts.create_session(self.user, '127.0.0.1', 'other device')
+        with mock.patch.object(self.server, '_youtube_browser_sessions'):
+            self.assertEqual(self.client.post('/logout/', json={'everywhere': True}).json, {'ok': True})
+        self.assertIsNone(self.accounts.validate_session(other_sid)[1])
+        self.assertEqual(self.client.get('/login/').status_code, 200)
+
+    def test_player_logout_reports_revocation_failure_and_can_retry(self):
+        self.login_player()
+        with mock.patch.object(self.accounts, 'revoke_session', side_effect=RuntimeError):
+            self.assertEqual(self.client.post('/logout/', json={}).status_code, 503)
+        with mock.patch.object(self.server, '_youtube_browser_sessions'):
+            self.assertEqual(self.client.post('/logout/', json={}).json, {'ok': True})
+        self.assertEqual(self.client.get('/login/').status_code, 200)
+
     def test_browser_lyrics_requires_a_live_session_and_never_caches_private_responses(self):
         path='/api/track/AAAAAAAAAAA/lyrics'
         lyrics=mock.Mock()

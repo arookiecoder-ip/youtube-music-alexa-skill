@@ -553,8 +553,7 @@
     </div>
   </dialog>
 
-  {# Ending this browser's session is one question, asked once. The confirm control
-     keeps the real href, so it leaves by the route the header link always used. #}
+  {# Confirm before submitting the sign-out form. #}
   <dialog class="account-dialog" id="dialog-signout"
           aria-labelledby="dialog-signout-title">
     <div class="dialog-head">
@@ -567,7 +566,10 @@
     </div>
     <div class="dialog-foot">
       <button class="tiny" type="button" data-dialog-close>Cancel</button>
-      <a class="tiny-link destructive" id="signout-confirm" href="/logout/">Sign out</a>
+      <form action="/logout/" method="post">
+        <input type="hidden" name="_csrf" value="{{ csrf_form }}">
+        <button type="submit" class="tiny-link destructive" id="signout-confirm">Sign out</button>
+      </form>
     </div>
   </dialog>
 

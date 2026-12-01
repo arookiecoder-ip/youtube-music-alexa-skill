@@ -36,14 +36,13 @@
   }
 
   async function doSignOut(everywhere) {
+    const result = await api('/logout/', everywhere ? { everywhere: true } : {});
+    if (result.ok !== true) throw new Error('Could not sign out. Try again.');
     if (window.stopSSE) window.stopSSE();
     try {
       localStorage.removeItem(window.CACHE_DEVICES_KEY || 'cachedDevices');
       localStorage.removeItem(window.CACHE_NP_KEY || 'cachedNowPlaying');
     } catch (_) {}
-    try {
-      await api('/logout/', everywhere ? { everywhere: true } : {});
-    } catch (_) { /* best-effort */ }
     try { await caches.delete('mb-pages-v1'); } catch (_) {}
     window.location.replace('/login/');
   }
@@ -512,11 +511,20 @@
       overlay.classList.add('open');
     }
     function hideConfirm() { overlay.classList.remove('open'); }
-    const logoutBtn = document.getElementById('logout');
+    const logoutBtn = document.getElementById('player-signout');
     if (logoutBtn) logoutBtn.onclick = () => showConfirm();
     if (cancelBtn) cancelBtn.addEventListener('click', hideConfirm);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) hideConfirm(); });
-    if (yesBtn) yesBtn.addEventListener('click', () => { const everywhere = everywhereEl.checked; hideConfirm(); doSignOut(everywhere); });
+    if (yesBtn) yesBtn.addEventListener('click', async () => {
+      yesBtn.disabled = true;
+      hideConfirm();
+      try {
+        await doSignOut(everywhereEl.checked);
+      } catch (error) {
+        toast(error.message, 'error');
+        yesBtn.disabled = false;
+      }
+    });
     window._showSignOutConfirm = showConfirm;
   })();
 

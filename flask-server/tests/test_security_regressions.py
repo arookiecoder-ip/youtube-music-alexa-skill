@@ -43,9 +43,9 @@ class OwnerSecurityTests(unittest.TestCase):
 
     def test_get_and_plain_form_logout_do_not_revoke_owner(self):
         with patch.object(server, '_jam_close_all') as close_jam:
-            self.assertEqual(self.owner.get('/logout/').status_code, 302)
+            self.assertEqual(self.owner.get('/logout/').status_code, 200)
             self.assertTrue(server._audio_session_valid(self.sid))
-            self.assertEqual(self.owner.post('/logout/', data={'everywhere': '1'}).status_code, 415)
+            self.assertEqual(self.owner.post('/logout/', data={'everywhere': '1'}).status_code, 403)
             close_jam.assert_not_called()
         with patch.object(server._youtube_browser_sessions, 'revoke', create=True):
             self.assertEqual(self.owner.post('/logout/', json={}).status_code, 200)

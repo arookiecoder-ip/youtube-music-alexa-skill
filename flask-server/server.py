@@ -7973,10 +7973,17 @@ def login():
 
 @app.route("/logout/", methods=["POST", "GET"])
 def logout():
-    if request.method == 'GET':
-        return redirect('/home' if _logged_in() else '/login/')
+    if request.method in ('GET', 'HEAD'):
+        if not (_logged_in() or _jam_guest()):
+            return redirect('/login/')
+        token = session.get('logout_csrf') or secrets.token_urlsafe(32)
+        session['logout_csrf'] = token
+        return _no_store(app.make_response(render_template('logout.html', logout_csrf=token)))
     if not request.is_json:
-        return error_response('Use a JSON POST to sign out.', 415)
+        supplied = request.form.get('_csrf', '')
+        tokens = (session.get('logout_csrf'), session.get('mu_ss_csrf'))
+        if not any(token and hmac.compare_digest(supplied.encode(), token.encode()) for token in tokens):
+            return error_response('Invalid logout request.', 403)
     # Revoke the sid server-side so every copy of this cookie dies now, not at
     # its 30-day expiry. "everywhere" kills all sessions on all devices; it is
     # accepted only from a JSON body (a cross-site form can't send one without
@@ -7991,11 +7998,16 @@ def logout():
         # browser session — it closes this account's own jam and session only.
         _jam_close_all(_jam_identity_id())
         try:
-            _sess, _u = _multiuser_layer.accounts.validate_session(session.get('mu_sid'))
-            if _sess:
-                _multiuser_layer.accounts.revoke_session(_sess['sid_hash'])
+            accounts = _multiuser_layer.accounts
+            if body.get('everywhere'):
+                accounts.revoke_all_sessions(mu_user, mu_user['id'])
+            else:
+                web_session, _ = accounts.validate_session(session.get('mu_sid'))
+                if web_session:
+                    accounts.revoke_session(web_session['sid_hash'])
         except Exception:
             logger.exception('multiuser session revoke failed at logout')
+            return error_response('Could not sign out. Try again.', 503)
         # Only the capture window closes; the account's stored YouTube session
         # stays, so signing out of the web remote is not a forced re-login.
         _youtube_browser_sessions.revoke(_current_identity())
@@ -8010,8 +8022,8 @@ def logout():
     # state included — survives a sign-out.
     _jam_members.leave(session.get('jam_member'))
     session.clear()
-    if request.method == "GET":
-        return redirect('/login/')
+    if not request.is_json:
+        return redirect('/login/', code=303)
     return jsonify({'ok': True})
 
 
@@ -8038,6 +8050,7 @@ def remote_page():
         "remote.html", asset_v=_STATIC_VERSION,
         jam_guest=_jam_guest() and not _valid_key_supplied(),
         remote_username=(mu_user or {}).get('username') or REMOTE_USER,
+        can_sign_out=mu_user is not None,
         is_authenticated=is_auth)))
 
 
@@ -14392,6 +14405,7 @@ def _render_root_shell():
         return _no_store(app.make_response(render_template(
             "remote.html", asset_v=_STATIC_VERSION,
             remote_username=(mu_user or {}).get('username') or REMOTE_USER,
+            can_sign_out=True,
             is_authenticated=is_auth)))
     if _jam_guest():
         return _no_store(app.make_response(render_template(

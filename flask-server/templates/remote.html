@@ -156,6 +156,9 @@
           <p class="profile-alert" id="profile-alert" hidden>
             Downloads need setup. <a href="/account#panel-providers">Set up downloads</a>
           </p>
+          {% if can_sign_out %}
+          <button class="profile-menu-link" id="player-signout" type="button">Sign out</button>
+          {% endif %}
           {% endif %}
         </div>
       </div>

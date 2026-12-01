@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign out · Music Box</title>
+</head>
+<body>
+  <main>
+    <h1>Sign out of this browser?</h1>
+    <form method="post" action="/logout/">
+      <input type="hidden" name="_csrf" value="{{ logout_csrf }}">
+      <button type="submit">Sign out</button>
+      <a href="/home">Cancel</a>
+    </form>
+  </main>
+</body>
+</html>

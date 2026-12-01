@@ -828,8 +828,8 @@ def test_a_destructive_action_asks_in_a_popup_and_only_its_answer_acts(origin, s
 def test_signing_out_of_this_browser_asks_in_a_dialog_before_it_leaves(origin):
     # The header link is the one destructive control that is not a button, and it
     # sits a hand's width from "Player". It asks in a popup instead of rewriting its
-    # own label; Cancel leaves the session alone, and the confirm control still
-    # leaves by the href the page has always used.
+    # own label; Cancel leaves the session alone, and confirmation submits
+    # the protected sign-out form.
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         opened = browser.new_context(viewport={"width": 1280, "height": 900}).new_page()
@@ -838,7 +838,7 @@ def test_signing_out_of_this_browser_asks_in_a_dialog_before_it_leaves(origin):
         opened.click("a.signout-link")
         opened.wait_for_selector("#dialog-signout[open]")
         assert opened.url.endswith("/account"), opened.url
-        assert opened.locator("#signout-confirm").get_attribute("href") == "/logout/"
+        assert opened.locator("#signout-confirm").evaluate("(button) => button.form.method") == "post"
         assert visible_text(opened, "a.signout-link") == "sign out"
         opened.click("#dialog-signout .dialog-foot [data-dialog-close]")
         opened.wait_for_timeout(80)
@@ -846,7 +846,9 @@ def test_signing_out_of_this_browser_asks_in_a_dialog_before_it_leaves(origin):
         assert opened.url.endswith("/account"), opened.url
         opened.click("a.signout-link")
         opened.wait_for_selector("#dialog-signout[open]")
-        opened.click("#signout-confirm")
+        with opened.expect_request(lambda req: req.url.endswith("/logout/")) as submitted:
+            opened.click("#signout-confirm")
+        assert submitted.value.method == "POST"
         opened.wait_for_timeout(500)
         assert "/logout/" in opened.url, opened.url
         opened.close()
