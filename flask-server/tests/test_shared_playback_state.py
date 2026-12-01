@@ -9,8 +9,9 @@ import unittest
 class SharedPlaybackErrors(unittest.TestCase):
     def setUp(self):
         source = Path(__file__).resolve().parents[1] / 'server.py'
-        node = next(node for node in ast.parse(source.read_text()).body
-                    if isinstance(node, ast.FunctionDef) and node.name == '_np_snapshot')
+        names = {'_np_snapshot', '_computed_position_ms', '_alexa_clock_update', '_alexa_clock_adjustment'}
+        nodes = [node for node in ast.parse(source.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
         self.now = 100
         self.output = {'playback_output': 'alexa', 'output_token': 'lease-one'}
         self.state = dict(playing=False, title='Song', artist='Artist', thumbnail='', video_id='AAAAAAAAAAA',
@@ -18,8 +19,8 @@ class SharedPlaybackErrors(unittest.TestCase):
         self.namespace = dict(_alexa_access_enabled=lambda: True, alexa_remote=SimpleNamespace(remote=SimpleNamespace(connection_state=True)), _now_playing=self.state, _volume_by_serial={}, secrets=secrets,
                               time=SimpleNamespace(time=lambda: self.now), _liked_version=0,
                               _playback_output=SimpleNamespace(snapshot=lambda: self.output),
-                              _queue_version_locked=lambda: 1, _computed_position_ms=lambda: 0)
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), self.namespace)
+                              _queue_version_locked=lambda: 1)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), self.namespace)
         self.snapshot = self.namespace['_np_snapshot']
 
     def test_independent_web_readers_and_legacy_reader(self):
