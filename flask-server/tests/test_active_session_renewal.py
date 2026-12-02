@@ -6,6 +6,11 @@ from test_multiuser import MultiUserTestBase
 
 class ActiveSessionRenewalTests(MultiUserTestBase):
     def setUp(self):
+        # Check the short-window renewal policy regardless of deployment defaults.
+        self.enterContext(mock.patch.dict('os.environ', {
+            'MULTIUSER_SESSION_HOURS': '12',
+            'MULTIUSER_SESSION_ABSOLUTE_DAYS': '7',
+        }))
         super().setUp()
         self.accounts=self.layer.accounts
         self.owner=self.accounts.get_user_by_username('owner')
