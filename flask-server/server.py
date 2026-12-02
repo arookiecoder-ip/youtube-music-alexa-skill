@@ -7681,6 +7681,11 @@ def alexa_account_identity():
                        and armed[2] >= current and armed[3] in ('play', 'resume'))
             cancelled = ((current and served == current and 0 <= time.time() - current <= 30) or
                          (recent and armed[2] < current and not _now_playing.get('playing')))
+            if (not pending and current and 0 <= time.time() - current <= 30
+                    and _now_playing.get('playback_processing')
+                    and _playback_output.snapshot()['playback_output'] == 'alexa'):
+                # A launch for the previous click arrived before its replacement was armed.
+                cancelled = True
             if pending and not cancelled:
                 _now_playing['_alexa_control_launch_served'] = current
             elif cancelled:
@@ -8074,13 +8079,27 @@ def jam_start():
             'device, then start the jam again.', 409)
     with _np_lock:
         seed = _np_snapshot(serial)
-    with _np_lock:
+        output = _playback_output.snapshot()
         _now_playing.pop('_jam_keep_playing_room', None)
+    echo = None
+    if output['playback_output'] == 'alexa' and not serial.startswith('mobile:'):
+        devices, _ = alexa_remote.remote.devices(refresh=False)
+        device = next((row for row in devices or [] if row.get('serial') == serial), {})
+        user = _mu_web_identity() or {}
+        echo = dict(serial=serial, identity=_PLAYER_IDENTITY.get(),
+                    name=device.get('name') or 'Alexa', username=user.get('username') or 'Host')
     token = _jam_open(_jam_identity_id())
     seed['queue'] = [row for row in seed.get('queue', []) if _valid_video_id(row.get('video_id'))]
     seed['queue_index'] = next((i for i, row in enumerate(seed['queue']) if row.get('video_id') == seed.get('video_id')), 0)
     _jam_members.ensure()
-    _jam_rooms.start(token, seed, device_id if isinstance(device_id, str) else '')
+    local_output = serial.removeprefix('mobile:') if serial.startswith('mobile:') else ''
+    try:
+        _jam_rooms.start(token, seed, local_output, echo=echo)
+    except JamConflict as exc:
+        _jam_close_all(_jam_identity_id())
+        return error_response(str(exc), 409)
+    if echo:
+        _jam_drive(token)
     if isinstance(device_id,str) and device_id and isinstance(body.get('devices'),list):
         user=_mu_web_identity()
         try:
@@ -8100,16 +8119,23 @@ def _restore_jam_playback(token, playback, browser_id):
     queue = playback['queue']
     index = playback['queue_index']
     track = queue[index] if 0 <= index < len(queue) else {}
-    keep_echo = (bool(track) and output['playback_output'] == 'alexa'
-                 and _now_playing.get('_jam_driver_room') == token
-                 and _now_playing.get('_jam_driver_entry') == track.get('entry_id')
-                 and _now_playing.get('video_id') == track['video_id'])
+    echo_video = _now_playing.get('video_id')
+    keep_echo = (bool(echo_video) and output['playback_output'] == 'alexa'
+                 and _now_playing.get('playing'))
     _now_playing['_jam_keep_playing_room'] = token
     if _now_playing.get('_jam_driver_room') == token:
         _now_playing.pop('_jam_driver_room', None)
     if keep_echo:
-        # The Echo already has the right track and cursor. Keep its stream
-        # and in-flight confirmation while installing the final queue order.
+        # Jam has an independent playback clock. Keep the Echo's active
+        # stream and use its actual track to anchor the returned queue.
+        if track.get('video_id') != echo_video:
+            index = next((i for i, row in enumerate(queue) if row['video_id'] == echo_video), -1)
+            if index == -1:
+                index = max(0, playback['queue_index'])
+                current = {key: _now_playing[key] for key in
+                           ('video_id', 'title', 'artist', 'artists', 'thumbnail', 'duration_ms')
+                           if key in _now_playing}
+                queue = queue[:index] + [current] + queue[index:]
         _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True)
         return
 
@@ -8288,7 +8314,13 @@ def _jam_echo_snapshot(token, details, state):
             actual=np.get('queue_index',-1)
             occurrence=state['queue'][actual] if isinstance(actual,int) and 0<=actual<len(state['queue']) else {}
             matches=occurrence.get('entry_id')==state['entry_id'] and np.get('video_id')==state.get('video_id')
-            preserve=matches and np.get('playing')==state['playing'] and np.get('playback_confirmed') and abs(int(np.get('position_ms') or 0)-state['position_ms'])<=1500
+            boundary = (ours and state['playing']
+                        and _now_playing.get('_jam_driver_entry') != state['entry_id']
+                        and _now_playing.get('_jam_driver_transport') == state.get('transport_revision', 1)
+                        and _now_playing.get('_jam_driver_seek') == state['seek_revision'])
+            tolerance_ms = 8000 if boundary else 1500
+            preserve = (matches and np.get('playing') == state['playing'] and np.get('playback_confirmed')
+                        and abs(int(np.get('position_ms') or 0) - state['position_ms']) <= tolerance_ms)
             if preserve and (ours or output.get('output_serial')==details['serial']):
                 _now_playing.update(_jam_driver_room=token,_jam_driver_entry=state['entry_id'],
                     _jam_driver_transport=state.get('transport_revision',1),_jam_driver_seek=state['seek_revision'],
@@ -8299,7 +8331,12 @@ def _jam_echo_snapshot(token, details, state):
             finished=bool(_now_playing.get('_alexa_finished_token') and _now_playing.get('_jam_driver_entry')==state['entry_id'])
             next_index=state['queue_index']+1
             advanced=ours and actual==next_index and occurrence.get('video_id')==np.get('video_id') and np.get('playing') and np.get('playback_confirmed')
-            if not matches and not advanced:return None
+            if not matches and not advanced:
+                prefetch = _prefetched_next or {}
+                if (boundary and prefetch.get('video_id') == state.get('video_id')
+                        and time.time() - prefetch.get('at', 0) < _PREFETCH_MAX_AGE):
+                    return {'buffered_boundary': True}
+                return None
             volume=_volume_by_serial.get(details['serial'])
         if mirrored:_notify_sse()
         volume_key=(details['identity'],details['serial'])
@@ -8357,9 +8394,18 @@ def _jam_send_echo(token, details, state):
                 position_ms=state['position_ms'],playing=True,playback_confirmed=False,playback_processing=True,
                 _jam_driver_room=token,_jam_driver_entry=state['entry_id'],_jam_driver_transport=state.get('transport_revision',1),
                 _jam_driver_seek=state['seek_revision'],_jam_driver_queue_version=state['queue_version'],alexa_intent_at=intent)
-        _ensure_audio_ready_for_play(metadata['video_id'],wait=False)
-        _arm_play(serial,metadata['video_id'],state['position_ms'])
-        return alexa_remote.remote.play_video_id(serial,metadata['video_id'],state['position_ms'])
+        with _np_lock:
+            if (_now_playing.get('_jam_driver_entry') != state['entry_id']
+                    or _now_playing.get('_jam_driver_transport') != state.get('transport_revision', 1)
+                    or _now_playing.get('_jam_driver_seek') != state['seek_revision']):
+                return None
+            intent = _now_playing.get('alexa_intent_at')
+            output_token = _playback_output.snapshot()['output_token']
+            _arm_play(serial, metadata['video_id'], state['position_ms'])
+        _ensure_audio_ready_for_play(metadata['video_id'], wait=False)
+        _schedule_play_dispatch(serial, metadata['video_id'], state['position_ms'],
+                                expected_intent=intent, expected_output=output_token)
+        return None
     finally:_PLAYER_IDENTITY.reset(identity_token)
 
 def _jam_drive(token):

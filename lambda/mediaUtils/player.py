@@ -610,14 +610,21 @@ class Api:
         started = time.monotonic()
         try:
             control = path in ('armed_play', 'next_track', 'api/alexa/identity')
+            retries = False if control else None
+            timeout = 3.0 if control else 25.0
+            if path == 'next_track':
+                # A dropped keep-alive connection can lose the only enqueue callback.
+                retries = urllib3.Retry(total=1, redirect=0, status=0, respect_retry_after_header=False)
+                timeout = 1.5
+
             request_id = getattr(handler_input.request_envelope.request, 'request_id', '')
             prefetched = (skill_bootstrap.take(request_id, api_url, params)
                           if path == 'api/alexa/identity' else None)
             if prefetched is not None:
                 response = prefetched.result()
             else:
-                response = http.request("GET", url, headers=skill_identity_headers(handler_input), timeout=urllib3.Timeout(total=3.0 if control else 25.0),
-                                        retries=False if control else None, redirect=False)
+                response = http.request("GET", url, headers=skill_identity_headers(handler_input), timeout=urllib3.Timeout(total=timeout),
+                                        retries=retries, redirect=False)
         except SkillAuthorizationError:
             raise
         except Exception:

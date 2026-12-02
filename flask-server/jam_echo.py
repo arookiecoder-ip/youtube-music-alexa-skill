@@ -6,6 +6,7 @@ import time
 import logging
 
 logger=logging.getLogger(__name__)
+_BUFFERED_BOUNDARY_GRACE = 6.0
 from alexa_playback_errors import authentication_failure
 
 
@@ -25,6 +26,7 @@ class JamEchoDriver:
 
     def _loop(self, token):
         previous = {}
+        boundaries = {}
         try:
             while True:
                 try:
@@ -43,10 +45,10 @@ class JamEchoDriver:
                 try:
                     for device, old in previous.items():
                         if device not in selected:
-                            self._dispatch(token, old, None)
+                            self._dispatch(token, old, None, boundaries)
                     for device, output in echoes.items():
                         if device in selected:
-                            self._dispatch(token, output, state)
+                            self._dispatch(token, output, state, boundaries)
                             for command in self.rooms.device_commands(token,device,output['member']):
                                 try:error=self.send(token,dict(json.loads(output['details']),device=device),dict(action='volume',value=command['value']))
                                 except Exception:error='This device could not change volume. Retry shortly.'
@@ -70,12 +72,28 @@ class JamEchoDriver:
             logger.warning('Jam Echo progress temporarily unavailable; retaining its last confirmed state')
             return None
 
-    def _dispatch(self, token, output, state):
+    def _dispatch(self, token, output, state, boundaries=None):
         details = dict(json.loads(output['details']),device=output['device'])
         if state and not state.get('video_id'):
             return
         intent = ('stop',) if state is None else (state['entry_id'],state['playing'],state['seek_revision'],state.get('transport_revision',1))
         key = hashlib.sha256(json.dumps(intent).encode()).hexdigest()
+        report = self._snapshot(token, details, state) if state else None
+        if boundaries is not None:
+            device = output['device']
+            if report and report.get('buffered_boundary'):
+                now = time.monotonic()
+                waiting_key, since = boundaries.get(device, (None, now))
+                if key != waiting_key:
+                    since = now
+                    boundaries[device] = (key, since)
+                if now - since < _BUFFERED_BOUNDARY_GRACE:
+                    return
+                report = None
+            else:
+                boundaries.pop(device, None)
+        if report and report.get('buffered_boundary'):
+            report = None
         claim=self.rooms.claim_echo(token,output['device'],key)
         if not claim:
             status=json.loads(output['status'])
@@ -83,12 +101,10 @@ class JamEchoDriver:
                 self.rooms.echo_report(token,output['device'],key,dict(playing=False,confirmed=False,processing=False),"Alexa did not confirm audio. Retry this output.")
                 return
             if state and state['playing']:
-                report = self._snapshot(token,details,state)
                 if report and (not output.get('error') or report.get('entry_id')!=state.get('entry_id')):
                     self.rooms.echo_report(token,output['device'],key,report,report.pop('error',''))
             return
-        report = self._snapshot(token,details,state) if state else None
-        if state and report and (claim=='initial' or report.get('preserve')) and report.get('confirmed') and report.get('playing')==state['playing'] and not report.get('processing') and report.get('video_id')==state['video_id'] and (state['seek_revision']==0 or report.get('preserve')) and abs(report.get('position_ms',0)-state['position_ms'])<=1500:
+        if state and report and (claim=='initial' or report.get('preserve')) and report.get('confirmed') and report.get('playing')==state['playing'] and not report.get('processing') and report.get('video_id')==state['video_id'] and (state['seek_revision']==0 or report.get('preserve')) and (report.get('preserve') or abs(report.get('position_ms',0)-state['position_ms'])<=1500):
             self.rooms.echo_report(token,output['device'],key,report)
             return
         self.rooms.echo_report(token,output['device'],key,dict(video_id=state.get('video_id','') if state else '',

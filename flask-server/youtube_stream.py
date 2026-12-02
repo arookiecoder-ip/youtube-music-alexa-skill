@@ -69,6 +69,7 @@ class _RecoveringAudio:
             self.headers['Content-Range'] = f'bytes {start}-{end}/{total}'
         self.reopen, self.video_id = reopen, video_id
         self.attempts, self.closed = 0, False
+        self.recovery_anchor = start
 
     @staticmethod
     def _close_error(error):
@@ -85,6 +86,10 @@ class _RecoveringAudio:
                 self._close_error(error)
         # Segment boundaries are normal progress; only broken transfers or
         # failed opens spend the response's two-attempt recovery budget.
+        # A later outage after sustained delivery gets a fresh recovery budget.
+        if self.position - self.recovery_anchor >= 1024 * 1024:
+            self.attempts = 0
+            self.recovery_anchor = self.position
         while True:
             if self.attempts >= 2:
                 raise StreamError('upstream_interrupted', 502)
@@ -520,7 +525,7 @@ class YouTubeStream:
                 except urllib.error.HTTPError as error:
                     status = error.code
                     error.close()
-                    if status in (403, 410) and attempt == 0:
+                    if status in (403, 410, 500, 502, 503, 504) and attempt == 0:
                         continue
                     raise StreamError('upstream_rate_limited' if status == 429 else 'upstream_error',
                                       416 if status == 416 else 503 if status == 429 else 502) from None

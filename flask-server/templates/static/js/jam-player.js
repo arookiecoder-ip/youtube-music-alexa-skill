@@ -36,6 +36,8 @@
     const snapshot = {
       ...playback,
       position_ms: localCursor ? Math.round(audio.currentTime * 1000) : playback.position_ms,
+      playback_confirmed: playback.playback_confirmed &&
+        (!playback.playing || playback.playback_running !== false),
       jam_playback: true,
       playback_revision: 0,
       state_updated_at: (playback.server_time_ms || Date.now()) / 1000,
@@ -177,6 +179,10 @@
     $('host').hidden = !state.host && !p.selected.includes(deviceId());
     $('multiple').closest('label').hidden = !state.host;
     $('multiple').checked = p.mode === 'multiple';
+    const echoSelected = p.selected.some(device => device.startsWith('echo:') ||
+      p.targets?.[device]?.startsWith('alexa:'));
+    $('multiple').disabled = echoSelected;
+    $('multiple').closest('label').title = echoSelected ? 'Alexa plays in single-device mode.' : '';
     $('outputs').hidden = !state.host;
     if (state.host) renderOutputs(p);
     renderMembers();

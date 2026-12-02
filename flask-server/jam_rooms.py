@@ -83,7 +83,7 @@ class JamRooms:
                 db.execute('UPDATE jam_rooms SET state=? WHERE token=?',(json.dumps(state),token));db.commit()
             return True
 
-    def start(self, token, snapshot, device):
+    def start(self, token, snapshot, device, *, echo=None):
         self.ensure()
         tracks = self.tracks(snapshot.get('queue') or [])
         # Seed from trusted account playback without changing media-item identity.
@@ -100,6 +100,18 @@ class JamRooms:
             position_ms=max(0, int(snapshot.get('position_ms') or 0)), anchored_at=self.clock(),
             revision=1, queue_version=1, seek_revision=0, transport_revision=1, shuffle=False, repeat='off', mode='single', selected=[device] if device else [])
         with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if echo:
+                identity, serial = echo['identity'], echo['serial']
+                echo_device = 'echo:' + hashlib.sha256(f'{identity}:{serial}'.encode()).hexdigest()[:32]
+                self._check_echo_reservations(db, token, [echo_device])
+                state['selected'] = [echo_device]
+                option = dict(id='current', kind='alexa', name=echo['name'], active=True, online=True)
+                details = dict(identity=identity, serial=serial, username=echo['username'],
+                               kind='alexa', server_echo=True, devices=[option])
+                db.execute('''INSERT OR REPLACE INTO jam_outputs
+                    (token,device,member,name,seen,error,details,status) VALUES(?,?,NULL,?,?,?,?,?)''',
+                    (token, echo_device, echo['name'], self.clock(), '', json.dumps(details), '{}'))
             db.execute('INSERT OR REPLACE INTO jam_rooms VALUES(?,?)', (token, json.dumps(state)))
             db.commit()
 
@@ -200,7 +212,10 @@ class JamRooms:
                 if not duplicate:
                     if action in ('remove', 'reorder', 'queue', 'shuffle', 'next', 'previous', 'select', 'repeat', 'configure', 'sort', 'clear_played', 'reshuffle', 'radio', 'clear') and body.get('revision') != state['revision']:
                         raise JamConflict('The Jam changed. Refresh and try again.')
-                    if action=='configure':self._check_echo_reservations(db,token,body.get('selected',[]))
+                    if action == 'configure':
+                        if body.get('mode') == 'multiple' and any(echo_selected(device) for device in state['selected']):
+                            raise ValueError('Choose a different audio output before enabling multi-device audio.')
+                        self._check_echo_reservations(db, token, body.get('selected', []))
                     self._command(state, action, body)
                     if state['mode']=='multiple' and any(echo_selected(device) for device in state['selected']):
                         raise ValueError('Echo devices are available only in single-device mode.')
