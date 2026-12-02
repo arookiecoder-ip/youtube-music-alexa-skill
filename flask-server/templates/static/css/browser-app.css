@@ -1,3 +1,9 @@
+@font-face {
+  font-family: Montserrat;
+  src: url('/static/fonts/montserrat-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
 /* The language picker uses the site's existing surface, type and accent tokens. */
 #np-more-menu [hidden] { display: none !important; }
 .app-sheet {
@@ -101,7 +107,7 @@
 }
 
 #np-lyrics-lines .np-lyric-line,
-#np-lyrics-lines button.np-lyric-line { font-family:'MusicBox Lyrics',sans-serif; font-size:clamp(23px,2.05vw,32px); font-weight:600; line-height:1.65; letter-spacing:.005em; }
+#np-lyrics-lines button.np-lyric-line { font-family:'Montserrat','MusicBox Lyrics',sans-serif; font-size:clamp(23px,2.05vw,32px); font-weight:600; line-height:1.65; letter-spacing:.005em; }
 #np-lyrics-lines .np-lyric-line.current,
 #np-lyrics-lines button.np-lyric-line.current:hover { color:#fff; opacity:1; }
 
@@ -116,4 +122,213 @@
     background-clip: text;
     color: transparent;
   }
+}
+
+/* Desktop fullscreen Now Playing */
+.np-cover-glow { display: none; }
+.np-fullscreen-button,
+.np-fullscreen-exit { display: none; }
+
+@media (min-width: 900px) {
+  .np-fullscreen-button:not([hidden]) {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 38px;
+    height: 38px;
+    border: 1px solid transparent;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    transition: background-color .2s ease;
+  }
+  .np-fullscreen-button:hover { background: rgba(255,255,255,.12); }
+  .np-fullscreen-button:focus-visible,
+  #np-fullscreen-lyrics:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+  .np-fullscreen-button svg { width: 21px; height: 21px; }
+
+  body.now-playing-route #now-playing-section.np-fullscreen {
+    inset: 0;
+    z-index: 260;
+    background: #100e14;
+    transition: none;
+  }
+  .np-fullscreen .np-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0;
+    color: #fff;
+  }
+  .np-fullscreen.np-cover-left .np-page {
+    grid-template-columns: minmax(0, 54fr) minmax(0, 46fr);
+  }
+  .np-cover-glow {
+    display: block;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    z-index: -1;
+    pointer-events: none;
+    background: #141219;
+    opacity: 0;
+    transition: opacity .65s ease-in-out;
+  }
+  .np-fullscreen .np-cover-glow { opacity: 1; }
+  .np-cover-glow canvas {
+    position: absolute;
+    width: 100%;
+    height: 115%;
+    top: -10%;
+    left: -12%;
+    opacity: .78;
+    filter: saturate(1.35);
+    mask-image: radial-gradient(ellipse, black 2%, transparent 71%);
+  }
+  .np-cover-glow canvas:nth-child(2) { left: 18%; top: -38%; }
+  .np-cover-glow canvas:nth-child(3) { left: 22%; top: 17%; }
+  .np-fullscreen .np-page::after {
+    z-index: -2;
+    background:
+      radial-gradient(ellipse at 24% 34%, rgba(10,8,14,.04), rgba(10,8,14,.66) 78%),
+      linear-gradient(180deg, rgba(10,8,14,.18), #100e14 112%);
+  }
+  .np-fullscreen .np-page-left {
+    gap: clamp(12px, 2.4vh, 24px);
+    padding: 32px clamp(24px, 4vw, 68px);
+    grid-area: 1 / 1;
+  }
+  .np-fullscreen .np-page-art {
+    width: min(680px, 100%, calc(100dvh - var(--playbar-h) - 150px));
+    border-radius: 18px;
+  }
+  .np-fullscreen .np-page-meta { max-width: 640px; }
+  .np-fullscreen .np-page-title-row { grid-template-columns: minmax(0, 1fr); }
+  .np-fullscreen .np-page-title-row .np-page-title { grid-column: 1; }
+  .np-fullscreen .np-page-title { color: #fff; }
+  .np-fullscreen .np-page-artist { display: none; }
+
+  .np-fullscreen .np-page-right { display: contents; }
+  .np-fullscreen .np-page { grid-template-rows: minmax(0, 1fr); }
+  .np-fullscreen #np-fullscreen-lyrics { grid-area: 1 / 2; }
+  .np-fullscreen .np-lyrics-header { display: contents; }
+  .np-fullscreen .np-content-tabs,
+  .np-fullscreen #np-lyrics-panel,
+  .np-fullscreen #np-queue-list,
+  .np-fullscreen .np-fullscreen-enter { display: none; }
+  .np-fullscreen .np-fullscreen-exit { display: inline; }
+  .np-fullscreen .np-fullscreen-button {
+    position: absolute;
+    z-index: 1;
+    top: 22px;
+    right: 24px;
+    width: 44px;
+    height: 44px;
+    color: #fff;
+    background: rgba(18,15,23,.65);
+    border-color: rgba(255,255,255,.2);
+  }
+  body.now-playing-route #now-playing-section.np-resizing { transition: none; }
+  .np-resizing .np-page-left { overflow: visible; }
+  .np-fullscreen #np-romanize {
+    position: absolute;
+    z-index: 1;
+    top: 22px;
+    right: 78px;
+    width: 44px;
+    height: 44px;
+    color: white;
+    background: rgba(18,15,23,.65);
+    transition: opacity .24s ease;
+  }
+  .np-pointer-idle #np-romanize:not(:focus-visible) { opacity: 0; }
+  body:has(.np-fullscreen) .player-section #progress {
+    opacity: 0;
+    translate: 0 4px;
+    transition: opacity .22s ease, translate .28s ease;
+  }
+  body:has(.np-fullscreen) .player-section:is(:hover, :has(:focus-visible)) #progress {
+    opacity: 1;
+    translate: 0 0;
+  }
+  body:has(.np-fullscreen) .player-section.is-visible {
+    translate: 0 calc(100% - 12px);
+    transition: translate .38s cubic-bezier(.22,.8,.24,1) !important;
+  }
+  body:has(.np-fullscreen) .player-section.is-visible:is(:hover, :has(:focus-visible)) {
+    translate: 0 0;
+  }
+  body:has(.np-pointer-idle),
+  body:has(.np-pointer-idle) * { cursor: none !important; }
+  .np-fullscreen .np-fullscreen-button { transition: opacity .24s ease, background-color .2s; }
+  .np-pointer-idle .np-fullscreen-button:not(:focus-visible) { opacity: 0; }
+  .np-fullscreen .np-fullscreen-button:hover { background: rgba(255,255,255,.18); }
+
+  #np-fullscreen-lyrics:not([hidden]) {
+    align-self: center;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: clamp(12px, 2.5vh, 26px);
+    height: min(72%, 540px);
+    min-width: 0;
+    margin-right: clamp(26px, 5vw, 84px);
+    animation: np-fullscreen-content .38s ease-out both;
+  }
+  .np-fullscreen-current {
+    overflow: visible;
+    font: 700 clamp(1.65rem, 3.4vw, 4rem)/1.42 'Montserrat', 'MusicBox Lyrics', system-ui, sans-serif;
+    overflow-wrap: anywhere;
+    text-shadow: 0 4px 22px rgba(0,0,0,.36);
+  }
+  .np-fullscreen-current > div {
+    animation: np-fullscreen-line .52s cubic-bezier(.2,.75,.25,1) both;
+  }
+  .np-fullscreen-nearby {
+    display: flex;
+    flex-direction: column;
+    gap: clamp(8px, 1.6vh, 18px);
+    padding-block: .14em;
+    overflow: hidden;
+    visibility: hidden;
+    opacity: 0;
+    font: 600 clamp(1rem, 2.15vw, 2.05rem)/1.45 'Montserrat', 'MusicBox Lyrics', system-ui, sans-serif;
+    overflow-wrap: anywhere;
+    transition: opacity .2s ease, visibility 0s linear .2s;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #np-fullscreen-lyrics:is(:hover, :focus-visible) .np-fullscreen-nearby > div {
+      animation: np-fullscreen-line .52s cubic-bezier(.2,.75,.25,1) both;
+    }
+  }
+  .np-fullscreen-before { justify-content: flex-end; }
+  #np-fullscreen-lyrics:is(:hover, :focus-visible) .np-fullscreen-nearby {
+    opacity: .42;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+}
+
+@keyframes np-fullscreen-content {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes np-fullscreen-line {
+  from { opacity: 0; transform: translateY(.85em); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .np-fullscreen .np-page-left,
+  #np-fullscreen-lyrics:not([hidden]),
+  .np-fullscreen-current > div { animation: none; }
+  .np-fullscreen-nearby,
+  .np-fullscreen-button { transition: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body:has(.np-fullscreen) .player-section.is-visible,
+  .np-fullscreen .np-fullscreen-button { transition: none !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .np-cover-glow { transition: none; }
 }

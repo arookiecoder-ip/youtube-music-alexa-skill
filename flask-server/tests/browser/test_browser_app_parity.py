@@ -190,6 +190,14 @@ def test_lyrics_scroll_and_romanize_preserves_timing(app_origin):
         expect(page.locator('.np-lyric-line.current')).to_have_text(page.locator('.np-lyric-line').nth(20).inner_text())
         page.get_by_role('button',name='Show original lyrics').click()
         expect(first).to_have_text('नमस्ते दुनिया 0')
+        page.get_by_role('button', name='Enter fullscreen').click()
+        fullscreen_toggle = page.locator('#np-romanize')
+        expect(fullscreen_toggle).to_be_visible()
+        fullscreen_toggle.click()
+        expect(page.locator('.np-fullscreen-current')).to_contain_text('namaste')
+        assert page.evaluate("document.fonts.check('600 24px Montserrat')")
+        page.get_by_role('button', name='Exit fullscreen').click()
+        assert fullscreen_toggle.evaluate("el => !!el.closest('#np-lyrics-panel')")
         page.screenshot(path='/tmp/musicbox-lyrics-updated.png',animations='disabled')
         assert not errors,errors
         browser.close()
@@ -288,4 +296,79 @@ def test_web_lyrics_and_timer_share_a_monotonic_alexa_correction(app_origin):
         page.evaluate('window.testPlaybackTime += 500')
         assert page.evaluate('progress.livePosition()') == 6680
         expect(page.locator('.np-lyric-line.current')).to_have_text('Corrected line')
+        browser.close()
+
+
+def test_desktop_now_playing_fullscreen(app_origin):
+    origin, _ = app_origin
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={'width': 1440, 'height': 900})
+        page.route('**/api/track/BBBBBBBBBBB/lyrics', lambda route: route.fulfill(
+            json={'available': True, 'text': 'Unsynced verse', 'lines': []}
+        ))
+        page.goto(origin + '/home')
+        page.wait_for_function("typeof window.openNowPlayingOverlay === 'function' && window.progress")
+        page.evaluate("""() => {
+            __appState._currentTrack = {video_id: 'AAAAAAAAAAA', title: 'Night drive'};
+            __appState._hasTrack = true;
+            __appState._currentVideoId = 'AAAAAAAAAAA';
+            dispatchEvent(new CustomEvent('musicbox:track'));
+            openNowPlayingOverlay();
+            window.lyricPosition = 200;
+            window.progress.livePosition = () => window.lyricPosition;
+        }""")
+        expect(page.locator('#np-tab-lyrics')).to_be_enabled()
+        art = page.locator('#np-page-art')
+        regular_width = art.bounding_box()['width']
+        page.get_by_role('button', name='Enter fullscreen').click()
+        page.wait_for_function('document.fullscreenElement === document.documentElement')
+        expect(page.locator('#np-fullscreen-toggle')).to_have_accessible_name('Exit fullscreen')
+        page.wait_for_function("!document.querySelector('.np-resizing')")
+        assert art.bounding_box()['width'] > regular_width
+
+        expect(page.locator('#np-page-artist')).to_be_hidden()
+        colors = page.locator('.np-cover-glow canvas')
+        expect(colors).to_have_count(3)
+        assert colors.evaluate_all('els => els.every(el => el.width === 1 && el.getAnimations().length === 1)')
+        page.mouse.move(50, 50)
+        expect(page.locator('body')).to_have_css('cursor', 'none')
+        page.mouse.move(60, 50)
+        expect(page.locator('body')).not_to_have_css('cursor', 'none')
+        lyrics = page.locator('#np-fullscreen-lyrics')
+        assert lyrics.bounding_box()["x"] >= art.bounding_box()["x"] + art.bounding_box()["width"]
+        current = lyrics.locator('.np-fullscreen-current')
+        upcoming = lyrics.locator('.np-fullscreen-after')
+        expect(current).to_have_text('First line')
+        expect(upcoming).to_be_hidden()
+        # Check the faded state without relying on headless fullscreen transition timing.
+        page.emulate_media(reduced_motion='reduce')
+        lyrics.hover(position={'x': 42, 'y': 42})
+        expect(upcoming).to_be_visible()
+        expect(upcoming).to_have_css('opacity', '0.42')
+        page.mouse.move(10, 10)
+        expect(upcoming).to_be_hidden()
+        page.emulate_media(reduced_motion='no-preference')
+        page.evaluate('window.lyricPosition = 1400')
+        expect(current).to_have_text('Next line')
+        expect(current.locator('div')).to_have_css('animation-name', 'np-fullscreen-line')
+
+        page.evaluate("""() => {
+            __appState._currentTrack = {video_id: 'BBBBBBBBBBB'};
+            dispatchEvent(new CustomEvent('musicbox:track'));
+        }""")
+        expect(lyrics).to_be_hidden()
+        expect(page.locator('#np-tab-lyrics')).to_be_enabled()
+        expect(page.locator('#np-lyrics-lines')).to_have_text('Unsynced verse')
+        page.evaluate('document.exitFullscreen()')
+        expect(page.get_by_role('button', name='Enter fullscreen')).to_be_focused()
+        expect(page.locator('#np-queue-list')).to_be_visible()
+
+        page.evaluate('document.documentElement.requestFullscreen = undefined')
+        page.get_by_role('button', name='Enter fullscreen').click()
+        expect(page.get_by_role('button', name='Exit fullscreen')).to_be_visible()
+        page.keyboard.press('Escape')
+        expect(page.get_by_role('button', name='Enter fullscreen')).to_be_visible()
+        page.set_viewport_size({'width': 390, 'height': 844})
+        expect(page.locator('#np-fullscreen-toggle')).to_be_hidden()
         browser.close()
