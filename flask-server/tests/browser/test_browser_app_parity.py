@@ -360,6 +360,9 @@ def test_desktop_now_playing_fullscreen(app_origin):
         expect(lyrics).to_be_hidden()
         expect(page.locator('#np-tab-lyrics')).to_be_enabled()
         expect(page.locator('#np-lyrics-lines')).to_have_text('Unsynced verse')
+        page.wait_for_function("!document.querySelector('.np-resizing')")
+        box = art.bounding_box()
+        assert abs(box['x'] + box['width'] / 2 - page.evaluate('innerWidth / 2')) < 2
         page.evaluate('document.exitFullscreen()')
         expect(page.get_by_role('button', name='Enter fullscreen')).to_be_focused()
         expect(page.locator('#np-queue-list')).to_be_visible()

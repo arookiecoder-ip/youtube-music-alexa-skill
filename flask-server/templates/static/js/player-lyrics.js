@@ -23,12 +23,11 @@
   let seekSelection = null;
   function renderFullscreenLyrics(animateLayout = true) {
     const timed = fullscreen && Boolean(data?.lines?.length) && !tab.disabled;
-    const alignLeft = fullscreen && data !== null;
-    const layoutChanged = fullscreen && alignLeft !== section.classList.contains('np-cover-left');
+    const layoutChanged = fullscreen && timed !== section.classList.contains('np-cover-left');
     const before = animateLayout && layoutChanged ? cover.getBoundingClientRect() : null;
     romanizeButton.hidden = fullscreen ? !timed || !originals.some(supportsRomanization) : !selected;
     fullscreenLyrics.hidden = !timed;
-    section.classList.toggle('np-cover-left', alignLeft);
+    section.classList.toggle('np-cover-left', timed);
     if (before) animateCover(before);
     currentLyric.replaceChildren();
     if (!timed) {
