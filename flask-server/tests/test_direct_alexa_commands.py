@@ -49,6 +49,7 @@ class DirectAlexaCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_volume_has_no_default_batching_delay(self):
         self.assertIsNone(await self.command(self.remote, 'echo', 'volume', 43))
         self.api.set_volume.assert_awaited_once_with(.43, queue_delay=0)
+        self.remote._api_for.assert_awaited_once_with("echo", require_online=True, cached_online=True)
 
 
     async def test_authentication_rejection_has_reconnect_message(self):
