@@ -6506,7 +6506,7 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
         response.status_code = status
         response.headers.update(error.headers)
         if error.status == 503:
-            response.headers['Retry-After'] = '2'
+            response.headers.setdefault('Retry-After', '2')
         return response
 
     def generate():

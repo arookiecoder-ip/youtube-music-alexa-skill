@@ -80,6 +80,9 @@ class Streaming(unittest.TestCase):
     def test_auth_error_after_refresh_does_not_loop_or_leak_slot(self):
         self.opener.open.side_effect=lambda *a,**k: (_ for _ in ()).throw(HTTPError(MEDIA['url'],403,'private',{},io.BytesIO()))
         with self.assertRaises(StreamError):self.stream.open(VID)
+        with self.assertRaises(StreamError) as blocked:
+            self.stream.open(VID)
+        self.assertEqual(blocked.exception.code, 'upstream_media_denied')
         self.assertEqual(self.opener.open.call_count,2)
         self.assertTrue(self.stream.slots.acquire(False));self.stream.slots.release()
 

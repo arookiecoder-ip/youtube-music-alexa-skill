@@ -58,7 +58,7 @@ class _RecoveringAudio:
     A refreshed signed URL must describe the same representation. Recovery keeps
     the original response headers and stream slot, and never repeats audio bytes.
     """
-    def __init__(self, upstream, start, end, segment_end, reopen, video_id, partial):
+    def __init__(self, upstream, start, end, segment_end, reopen, video_id, partial, media_denied):
         self.upstream, self.position, self.end = upstream, start, end
         self.segment_end = segment_end
         self.status = 206 if partial else 200
@@ -70,6 +70,7 @@ class _RecoveringAudio:
         self.reopen, self.video_id = reopen, video_id
         self.attempts, self.closed = 0, False
         self.recovery_anchor = start
+        self.media_denied = media_denied
 
     @staticmethod
     def _close_error(error):
@@ -99,6 +100,8 @@ class _RecoveringAudio:
                 break
             except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
                 self._close_error(error)
+                if self.attempts >= 2 and isinstance(error, urllib.error.HTTPError) and error.code == 403:
+                    raise self.media_denied() from None
         logging.getLogger(__name__).info(
             '[stream-recovery] resumed video=%s offset=%s attempt=%s',
             self.video_id, self.position, self.attempts)
@@ -347,6 +350,7 @@ class YouTubeStream:
         self._resolver_for = resolver_for
         self._owns_resolver = resolver is None and resolver_for is None
         self._active = {}
+        self._media_denials = {}
         self._active_sequence = 0
         self._lock = threading.RLock()
         atexit.register(self.close)
@@ -442,6 +446,17 @@ class YouTubeStream:
                     relay.headers.update({'ETag':cached.headers['ETag'], 'Cache-Control':'no-store',
                         'X-Audio-Delivery':'youtube-stream', 'X-Audio-Source':'current-track'})
                     return relay
+            def media_denied():
+                with self._lock:
+                    self._media_denials[cache_video] = time.monotonic() + 15
+                return StreamError('upstream_media_denied', 503, {'Retry-After': '15'})
+
+            with self._lock:
+                now = time.monotonic()
+                self._media_denials = {key: until for key, until in self._media_denials.items() if until > now}
+                until = self._media_denials.get(cache_video)
+                if until is not None:
+                    raise StreamError('upstream_media_denied', 503, {'Retry-After': str(max(1, int(until-now+0.999)))})
             ticket = self.current.ticket(cache_video)
             for attempt in range(2):
                 media = self.resolve(video_id, refresh=bool(attempt), **({'audio_track': audio_track} if audio_track else {}))
@@ -509,7 +524,7 @@ class YouTubeStream:
                                 raise
                             return response, segment_last
                         upstream = _RecoveringAudio(upstream, stream_start, stream_end,
-                            segment_end, reopen, video_id, bool(selected_range))
+                            segment_end, reopen, video_id, bool(selected_range), media_denied)
                     first = upstream.read1(16384) if method != 'HEAD' else b''
                     if method != 'HEAD' and not first:
                         raise StreamError('empty_audio', 502)
@@ -527,6 +542,8 @@ class YouTubeStream:
                     error.close()
                     if status in (403, 410, 500, 502, 503, 504) and attempt == 0:
                         continue
+                    if status == 403:
+                        raise media_denied() from None
                     raise StreamError('upstream_rate_limited' if status == 429 else 'upstream_error',
                                       416 if status == 416 else 503 if status == 429 else 502) from None
             raise StreamError()
