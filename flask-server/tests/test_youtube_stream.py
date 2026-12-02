@@ -319,6 +319,16 @@ class WorkerLifecycle(unittest.TestCase):
         self.addCleanup(stream.close)
         return stream
 
+    def test_worker_accepts_large_but_bounded_player_response_headers(self):
+        stream = self.worker("""import json, sys
+assert '--max-http-header-size=65536' in sys.argv
+assert '--experimental-permission' in sys.argv
+for line in sys.stdin:
+    message = json.loads(line)
+    print(json.dumps({'id': message['id'], 'result': {'ready': True}}), flush=True)
+""")
+        self.assertEqual(stream.resolve(), {'ready': True})
+
     def test_single_worker_handles_concurrent_replies(self):
         stream=self.worker('''import sys,json
 for line in sys.stdin:

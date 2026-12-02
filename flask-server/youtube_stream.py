@@ -267,9 +267,11 @@ class Resolver:
                         allowed.append(str(Path(cookie_path).resolve()))
                     if env.get('NODE_EXTRA_CA_CERTS'):
                         allowed.append(env['NODE_EXTRA_CA_CERTS'])
+                    # YouTube's player bootstrap can exceed Node's 16 KiB response
+                    # header limit. Keep the resolver's allowance bounded.
                     self._process = self.popen(
                         [os.environ.get('YOUTUBE_NODE', 'node'), '--max-old-space-size=256',
-                         '--experimental-permission', *['--allow-fs-read='+path for path in allowed],
+                         '--max-http-header-size=65536', '--experimental-permission', *['--allow-fs-read='+path for path in allowed],
                          self.worker],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
