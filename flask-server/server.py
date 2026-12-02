@@ -10092,7 +10092,8 @@ def alexa_command():
             # when no webhook has advanced the staged state in the meantime.
             with _np_lock:
                 staged_revision = int(previous_now_playing.get('playback_revision', 0)) + 1
-                if _now_playing.get('playback_revision') == staged_revision:
+                if (_now_playing.get('playback_revision') == staged_revision
+                        and (action != 'pause' or _now_playing.get('_alexa_pause_pending'))):
                     restore_snapshot(_now_playing, previous_now_playing)
                     should_notify_restore = True
                 else:

@@ -1735,7 +1735,7 @@ class AlexaRemote:
         started = time.monotonic()
         # Reject early if the target Echo is offline: it can't be reached, and a
         # transport/volume command would otherwise fail opaquely or hang.
-        api, error = await self._api_for(serial, require_online=True, cached_online=action in ("play", "pause"))
+        api, error = await self._api_for(serial, require_online=True, cached_online=action in ("play", "pause", "volume"))
         logger.info("[echo-command-timing] action=%s device_lookup_ms=%.0f",
                     action, (time.monotonic() - started) * 1000)
         if error:
