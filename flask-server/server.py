@@ -61,13 +61,14 @@ def _account_audio_cookie_path(identity):
 
 _youtube_streams = _YouTubeStreamPool(
     lambda identity: YouTubeStream(
-        lambda: Supporting.get_ytdlp_cookies_file(identity),
+        lambda: _account_audio_cookie_path(identity) or Supporting.get_ytdlp_cookies_file(identity),
         enabled=_YOUTUBE_STREAMING_ENABLED, global_slots=_global_audio_slots,
         # Resolved per play, not captured: when the credential changes the next
         # song uses the worker for the new jar, and the old worker stays warm for
         # whoever is still on it until the LRU drops it.
         resolver_for=lambda: _youtube_resolvers.get(
             _account_audio_cookie_path(identity) or Supporting.get_ytdlp_cookies_file(identity)),
+        shared_cookie_file=lambda: _server_cookie_fallback(),
         fallback_resolver_for=lambda: (
             _youtube_resolvers.get(path) if (path := _server_cookie_fallback()) else None
         ) if identity != _SERVER_IDENTITY else None),

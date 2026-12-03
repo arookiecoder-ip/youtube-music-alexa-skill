@@ -20,12 +20,13 @@ from pathlib import Path
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
-from current_audio import CurrentAudio, byte_bounds
+from current_audio import CachedResponse, CurrentAudio, byte_bounds
 
 
 class StreamError(Exception):
@@ -336,7 +337,7 @@ class YouTubeStream:
 
     def __init__(self, cookie_file, enabled=False, worker=None, timeout=15,
                  opener=None, popen=subprocess.Popen, capacity=8, current=None,
-                 resolver=None, resolver_for=None, global_slots=None, fallback_resolver_for=None):
+                 resolver=None, resolver_for=None, global_slots=None, fallback_resolver_for=None, shared_cookie_file=None):
         self.enabled, self.cookie_file = enabled, cookie_file
         self._worker, self._timeout, self._popen = worker, timeout, popen
         self.opener = opener or urllib.request.build_opener(
@@ -349,6 +350,7 @@ class YouTubeStream:
         self._resolver = resolver
         self._resolver_for = resolver_for
         self._fallback_resolver_for = fallback_resolver_for
+        self._shared_cookie_file = shared_cookie_file
         self._owns_resolver = resolver is None and resolver_for is None
         self._active = {}
         self._media_denials = {}
@@ -417,6 +419,41 @@ class YouTubeStream:
         metadata = self.resolve(video_id).get('metadata') or {}
         return {key: metadata[key] for key in ('video_id', 'title', 'artist', 'thumbnail', 'duration_ms', 'is_live') if key in metadata}
 
+    def _open_shared_audio(self, cookie_path, video_id, method, byte_range, if_range, release):
+        """Complete shared-session audio before advertising a response length."""
+        if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+            raise StreamError('invalid_video', 400)
+        with tempfile.TemporaryDirectory(prefix='musicbox-shared-') as directory:
+            path = Path(directory)
+            jar = path / 'cookies.txt'
+            jar.write_bytes(Path(cookie_path).read_bytes())
+            output = path / 'track.m4a'
+            try:
+                subprocess.run([
+                    'python', '-m', 'yt_dlp', '--ignore-config', '--js-runtimes', 'node',
+                    '--cookies', str(jar), '--no-playlist', '-f', '140', '--max-filesize', '64M',
+                    '--socket-timeout', '6', '--retries', '1', '--quiet', '-o', str(output),
+                    '--', 'https://music.youtube.com/watch?v=' + video_id,
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25, check=True)
+                with output.open('rb') as audio:
+                    length = os.fstat(audio.fileno()).st_size
+                    if not 0 < length <= CurrentAudio.MAX_BYTES:
+                        raise StreamError('invalid_audio_length', 502)
+                    etag = '"' + hashlib.file_digest(audio, 'sha256').hexdigest() + '"'
+                    selected_range = byte_range if not if_range or if_range == etag else None
+                    try:
+                        start, end = byte_bounds(selected_range, length)
+                    except ValueError:
+                        raise StreamError('invalid_range', 416, {'Content-Range': f'bytes */{length}'}) from None
+                    cached = CachedResponse(os.dup(audio.fileno()), start, end, length, etag,
+                                            bool(selected_range), method == 'HEAD', lambda: None)
+            except (OSError, subprocess.SubprocessError):
+                raise StreamError('shared_audio_unavailable', 503) from None
+        relay = Relay(cached, b'', release)
+        relay.headers.update({'ETag': etag, 'Cache-Control': 'no-store',
+                              'X-Audio-Delivery': 'youtube-stream', 'X-Audio-Source': 'youtube'})
+        return relay
+
     def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None):
         if audio_track and not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', audio_track):
             raise StreamError('invalid_audio_track', 400)
@@ -457,6 +494,10 @@ class YouTubeStream:
                     relay.headers.update({'ETag':cached.headers['ETag'], 'Cache-Control':'no-store',
                         'X-Audio-Delivery':'youtube-stream', 'X-Audio-Source':'current-track'})
                     return relay
+            shared = self._shared_cookie_file() if self._shared_cookie_file else None
+            if shared and not audio_track and self.cookie_file() == shared:
+                return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
+
             def media_denied():
                 with self._lock:
                     self._media_denials[cache_video] = time.monotonic() + 15

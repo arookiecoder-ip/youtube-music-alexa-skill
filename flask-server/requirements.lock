@@ -1568,9 +1568,11 @@ yarl==1.25.1 \
     #   aiohttp
     #   alexapy
     #   authcaptureproxy
-yt-dlp==2026.7.4 \
-    --hash=sha256:b094813404f87a9dd2186f00815231df32e5fd8a5403be0f807b3bb2d21a4432 \
-    --hash=sha256:f11f2b11d5a8ac4059f9bdf29fa4407dc7c6bb00c5097e95ca22a7a9db518266
+yt-dlp==2026.11.23 \
+    --hash=sha256:e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35
+    # via -r flask-server/requirements.txt
+yt-dlp-ejs==0.8.0 \
+    --hash=sha256:79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f4bdb4
     # via -r flask-server/requirements.txt
 ytmusicapi==1.12.3 \
     --hash=sha256:be81511af7494eec8e5970c56a10e51aada6253246649e4ea6714fd6aeb654ee \
