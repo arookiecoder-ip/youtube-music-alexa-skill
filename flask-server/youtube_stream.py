@@ -578,28 +578,55 @@ class YouTubeStream:
             self.slots.release()
             if self.global_slots is not None:
                 self.global_slots.release()
-        upstream = None
         try:
             shared = self._shared_cookie_file() if self._shared_cookie_file else None
             account_cookie = self.cookie_file() if shared else None
-            if shared and not audio_track:
+            shared_resolver = self._shared_resolver(shared)
+            if shared_resolver is not None:
                 try:
-                    return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
+                    return self._open_direct(video_id, cache_video, method, byte_range, if_range,
+                                             audio_track, release, shared_resolver.resolve,
+                                             probe_tail=not audio_track)
                 except StreamError as error:
-                    if error.status not in (502, 503) or not account_cookie or account_cookie == shared:
+                    if error.status not in (502, 503):
                         raise
-
-            resolve = self.resolve
-            if shared and audio_track and self._fallback_resolver_for:
-                shared_resolver = self._fallback_resolver_for()
-                if shared_resolver is not None:
-                    def resolve(video_id, **options):
+                    if not audio_track:
                         try:
-                            return shared_resolver.resolve(video_id, **options)
-                        except StreamError as error:
-                            if error.code != 'authentication_required' or not account_cookie or account_cookie == shared:
+                            return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
+                        except StreamError as fallback_error:
+                            if fallback_error.status not in (502, 503):
                                 raise
-                            return self._active_resolver().resolve(video_id, **options)
+                    if not account_cookie or account_cookie == shared:
+                        raise
+            return self._open_direct(video_id, cache_video, method, byte_range, if_range,
+                                     audio_track, release, self.resolve)
+        except BaseException:
+            release()
+            raise
+
+    def _shared_resolver(self, shared):
+        if shared and self._fallback_resolver_for is not None:
+            return self._fallback_resolver_for()
+        if shared and self.cookie_file() == shared:
+            return self._active_resolver()
+        return None
+
+    def prepare_playback(self, video_id=None):
+        """Warm the same credential and URL cache used by the audio endpoint."""
+        shared = self._shared_cookie_file() if self._shared_cookie_file else None
+        resolver = self._shared_resolver(shared)
+        if resolver is not None:
+            try:
+                return resolver.resolve(video_id)
+            except StreamError as error:
+                if error.code != 'authentication_required':
+                    raise
+        return self.resolve(video_id)
+
+    def _open_direct(self, video_id, cache_video, method, byte_range, if_range,
+                     audio_track, release, resolve, *, probe_tail=False):
+        upstream = None
+        try:
             try:
                 cached = self.current.open(cache_video, byte_range, if_range, method=='HEAD')
             except ValueError:
@@ -618,15 +645,17 @@ class YouTubeStream:
                         'X-Audio-Delivery':'youtube-stream', 'X-Audio-Source':'current-track'})
                     return relay
 
+            denial_key = (cache_video, probe_tail)
+
             def media_denied():
                 with self._lock:
-                    self._media_denials[cache_video] = time.monotonic() + 15
+                    self._media_denials[denial_key] = time.monotonic() + 15
                 return StreamError('upstream_media_denied', 503, {'Retry-After': '15'})
 
             with self._lock:
                 now = time.monotonic()
                 self._media_denials = {key: until for key, until in self._media_denials.items() if until > now}
-                until = self._media_denials.get(cache_video)
+                until = self._media_denials.get(denial_key)
                 if until is not None:
                     raise StreamError('upstream_media_denied', 503, {'Retry-After': str(max(1, int(until-now+0.999)))})
             ticket = self.current.ticket(cache_video)
@@ -669,6 +698,15 @@ class YouTubeStream:
                     if advertised_length is not None and int(advertised_length) != segment_end-stream_start+1:
                         raise StreamError('invalid_audio_length', 502)
                     expected_length = stream_end-stream_start+1
+                    if probe_tail and method != 'HEAD' and segment_end < stream_end:
+                        tail_start = max(segment_end + 1, stream_end - self.UPSTREAM_CHUNK_BYTES + 1)
+                        with self.opener.open(urllib.request.Request(
+                                media['url'], headers={'Accept-Encoding': 'identity',
+                                    'Range': f'bytes={tail_start}-{stream_end}'}), timeout=3) as tail:
+                            if (tail.status != 206
+                                    or tail.headers.get('Content-Range') != f'bytes {tail_start}-{stream_end}/{total_length}'
+                                    or not tail.read(1)):
+                                raise StreamError('invalid_recovery_range', 502)
                     if method != 'HEAD':
                         transport_media = [media]
                         original_etag = etag
@@ -713,6 +751,9 @@ class YouTubeStream:
                     status = error.code
                     error.close()
                     if status in (403, 410, 500, 502, 503, 504) and attempt == 0:
+                        if upstream:
+                            upstream.close()
+                            upstream = None
                         continue
                     if status == 403:
                         raise media_denied() from None
@@ -722,7 +763,6 @@ class YouTubeStream:
         except Exception as error:
             if upstream:
                 upstream.close()
-            release()
             if isinstance(error, StreamError):
                 raise
             raise StreamError('upstream_unavailable') from None

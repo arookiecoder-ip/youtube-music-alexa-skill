@@ -490,3 +490,45 @@ class CookieFallbackTests(unittest.TestCase):
                     self.stream.resolve(VID)
                 self.assertEqual(raised.exception.code, code)
         self.fallback.assert_not_called()
+
+
+class SharedPlaybackFastPathTests(unittest.TestCase):
+    def setUp(self):
+        self.opener = Mock()
+        self.account = Mock()
+        self.shared = Mock()
+        self.shared.resolve.return_value = MEDIA
+        self.stream = YouTubeStream(lambda: 'account', opener=self.opener, resolver=self.account,
+                                    fallback_resolver_for=lambda: self.shared,
+                                    shared_cookie_file=lambda: 'shared')
+        self.stream.UPSTREAM_CHUNK_BYTES = 4
+        self.addCleanup(self.stream.close)
+
+    @staticmethod
+    def segment(start, end):
+        return Upstream(b'123456789012'[start:end + 1], status=206,
+                        headers={'Content-Range': f'bytes {start}-{end}/12'})
+
+    def test_shared_resolver_warms_and_streams_without_downloader(self):
+        tail = self.segment(8, 11)
+        self.opener.open.side_effect = [
+            self.segment(0, 3), tail, self.segment(4, 7), self.segment(8, 11),
+        ]
+        with unittest.mock.patch.object(self.stream, '_open_shared_audio') as downloader:
+            self.assertEqual(self.stream.prepare_playback(VID), MEDIA)
+            self.assertEqual(b''.join(self.stream.open(VID).chunks()), b'123456789012')
+            downloader.assert_not_called()
+        self.account.resolve.assert_not_called()
+        self.assertTrue(tail.closed)
+
+    def test_denied_tail_uses_shared_downloader_before_sending_audio(self):
+        first, retry = self.segment(0, 3), self.segment(0, 3)
+        def denied():
+            return HTTPError(MEDIA['url'], 403, 'denied', {}, io.BytesIO())
+        self.opener.open.side_effect = [first, denied(), retry, denied()]
+        with unittest.mock.patch.object(self.stream, '_open_shared_audio') as downloader:
+            self.assertIs(self.stream.open(VID), downloader.return_value)
+            self.assertEqual(downloader.call_args.args[:2], ('shared', VID))
+            downloader.call_args.args[-1]()
+        self.assertTrue(first.closed and retry.closed)
+        self.account.resolve.assert_not_called()

@@ -4821,7 +4821,7 @@ def _ensure_audio_ready_for_play(video_id, wait=False, generation=None, prefetch
     def prepare_url():
         if not _generation_superseded(generation):
             try:
-                return _youtube_stream_for(identity).resolve(video_id)
+                return _youtube_stream_for(identity).prepare_playback(video_id)
             except StreamError:
                 return None
     if wait:
@@ -15170,7 +15170,7 @@ if _YOUTUBE_STREAMING_ENABLED:
 
     def _initialize_youtube_stream():
         try:
-            _youtube_stream_for(_OWNER_IDENTITY).resolve()
+            _youtube_stream_for(_OWNER_IDENTITY).prepare_playback()
         except StreamError:
             logger.warning('YouTube streaming client will retry initialization on playback.')
     _audio_jobs.submit('__youtube_stream_init__', _initialize_youtube_stream)
