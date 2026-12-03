@@ -14,7 +14,7 @@ from status_monitor import Metrics, CachedCollector, file_info, system_snapshot
 from playback_failover import PlaybackFailoverBudget
 from alexa_playback_errors import authentication_failure as _alexa_auth_error
 from audio_jobs import AudioJobs
-from youtube_stream import Resolver, YouTubeStream, StreamError
+from youtube_stream import Resolver, YouTubeStream, StreamError, warm_shared_downloader
 from playback_contract import restore_snapshot
 from player_state import (IDENTITY as _PLAYER_IDENTITY, PlayerStateRegistry as _PlayerStateRegistry,
                           PlayerStateView as _PlayerStateView, PlayerStateProxy as _PlayerStateProxy,
@@ -15166,6 +15166,8 @@ except Exception:  # noqa: BLE001 - optional subsystem must not break startup
     raise RuntimeError("Multi-user authentication initialization failed; refusing to start") from None
 
 if _YOUTUBE_STREAMING_ENABLED:
+    warm_shared_downloader()
+
     def _initialize_youtube_stream():
         try:
             _youtube_stream_for(_OWNER_IDENTITY).resolve()

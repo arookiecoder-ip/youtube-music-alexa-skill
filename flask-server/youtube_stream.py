@@ -131,6 +131,50 @@ class _RecoveringAudio:
             self.upstream.close()
 
 
+# Keep one interpreter ready with yt-dlp imported. Requests take ownership
+# of a worker's pipes while a replacement warms independently.
+_WARM_DOWNLOADER = """
+import json
+import sys
+import yt_dlp
+yt_dlp.main(json.loads(sys.stdin.buffer.readline()))
+"""
+_warm_downloader = None
+_warm_downloader_lock = threading.Lock()
+
+
+def _spawn_downloader():
+    return subprocess.Popen(
+        ['python', '-c', _WARM_DOWNLOADER], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    )
+
+
+def warm_shared_downloader():
+    global _warm_downloader
+    with _warm_downloader_lock:
+        if _warm_downloader is None or _warm_downloader.poll() is not None:
+            _warm_downloader = _spawn_downloader()
+
+
+@atexit.register
+def _close_warm_downloader():
+    with _warm_downloader_lock:
+        if _warm_downloader is not None:
+            _warm_downloader.kill()
+            _warm_downloader.communicate()
+
+
+def _take_warm_downloader():
+    global _warm_downloader
+    with _warm_downloader_lock:
+        worker = _warm_downloader
+        _warm_downloader = _spawn_downloader()
+        if worker is None or worker.poll() is not None:
+            worker = _spawn_downloader()
+        return worker
+
+
 class _DownloaderAudio:
     def __init__(self, process, directory):
         self.process = process
@@ -461,15 +505,18 @@ class YouTubeStream:
         try:
             jar = Path(directory.name) / 'cookies.txt'
             jar.write_bytes(Path(cookie_path).read_bytes())
-            process = subprocess.Popen([
-                'python', '-m', 'yt_dlp', '--ignore-config', '--js-runtimes', 'node',
+            arguments = [ '--ignore-config', '--js-runtimes', 'node',
                 '--cookies', str(jar), '--no-playlist', '-f', '140', '--max-filesize', '64M',
                 '--socket-timeout', '6', '--retries', '1', '--quiet', '--no-warnings',
                 '--no-simulate', '--fixup', 'never', '--print-to-file',
                 'before_dl:%(filesize)s', '/dev/stderr', '-o', '-',
                 '--', 'https://music.youtube.com/watch?v=' + video_id,
-            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            ]
+            process = _take_warm_downloader()
             upstream = _DownloaderAudio(process, directory)
+            with process.stdin:
+                payload = json.dumps(arguments).encode() + b'\n'
+                process.stdin.write(payload)
             if not select.select([process.stderr], [], [], 20)[0]:
                 raise StreamError('shared_audio_unavailable', 503)
             size = process.stderr.readline(128).strip()
