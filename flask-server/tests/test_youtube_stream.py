@@ -440,3 +440,53 @@ class LanguageStreaming(unittest.TestCase):
             self.assertEqual(failure.exception.status,400)
         self.assertTrue(stream.slots.acquire(False))
         stream.slots.release()
+
+
+class CookieFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.primary = Mock()
+        self.shared = Mock()
+        self.fallback = Mock(return_value=self.shared)
+        self.stream = YouTubeStream(lambda: None, resolver=self.primary,
+                                    fallback_resolver_for=self.fallback)
+        self.addCleanup(self.stream.close)
+
+    def test_successful_account_lookup_keeps_its_session(self):
+        self.primary.resolve.return_value = MEDIA
+        self.assertEqual(self.stream.resolve(VID), MEDIA)
+        self.fallback.assert_not_called()
+
+    def test_shared_session_receives_original_track_and_refresh(self):
+        self.primary.resolve.side_effect = StreamError('authentication_required')
+        self.shared.resolve.return_value = MEDIA
+        self.assertEqual(self.stream.resolve(VID, refresh=True, audio_track='en.1'), MEDIA)
+        self.shared.resolve.assert_called_once_with(VID, refresh=True, audio_track='en.1')
+
+    def test_missing_or_identical_fallback_preserves_original_error(self):
+        error = StreamError('authentication_required')
+        self.primary.resolve.side_effect = error
+        for resolver in (None, self.primary):
+            with self.subTest(resolver=resolver):
+                self.primary.reset_mock()
+                self.fallback.return_value = resolver
+                with self.assertRaises(StreamError) as raised:
+                    self.stream.resolve(VID)
+                self.assertIs(raised.exception, error)
+                self.primary.resolve.assert_called_once()
+
+    def test_two_rejected_sessions_stop_after_one_fallback(self):
+        self.primary.resolve.side_effect = StreamError('authentication_required')
+        self.shared.resolve.side_effect = StreamError('authentication_required')
+        with self.assertRaises(StreamError):
+            self.stream.resolve(VID)
+        self.primary.resolve.assert_called_once()
+        self.shared.resolve.assert_called_once()
+
+    def test_non_authentication_errors_leave_shared_session_unused(self):
+        for code in ('resolve_timeout', 'track_unavailable', 'audio_track_unavailable'):
+            with self.subTest(code=code):
+                self.primary.resolve.side_effect = StreamError(code)
+                with self.assertRaises(StreamError) as raised:
+                    self.stream.resolve(VID)
+                self.assertEqual(raised.exception.code, code)
+        self.fallback.assert_not_called()
