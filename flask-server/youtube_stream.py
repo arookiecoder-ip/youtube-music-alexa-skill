@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import subprocess
 import tempfile
 import threading
@@ -26,7 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
-from current_audio import CachedResponse, CurrentAudio, byte_bounds
+from current_audio import CurrentAudio, byte_bounds
 
 
 class StreamError(Exception):
@@ -128,6 +129,38 @@ class _RecoveringAudio:
         if not self.closed:
             self.closed = True
             self.upstream.close()
+
+
+class _DownloaderAudio:
+    def __init__(self, process, directory):
+        self.process = process
+        self.directory = directory
+        self.remaining = 0
+        self.closed = False
+
+    def read1(self, count):
+        if not self.remaining:
+            return b''
+        if not select.select([self.process.stdout], [], [], 10)[0]:
+            raise StreamError('upstream_interrupted', 502)
+        block = self.process.stdout.read(min(count, self.remaining))
+        if not block:
+            raise StreamError('upstream_interrupted', 502)
+        self.remaining -= len(block)
+        return block
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self.process.poll() is None:
+                self.process.kill()
+            self.process.wait()
+        finally:
+            self.process.stdout.close()
+            self.process.stderr.close()
+            self.directory.cleanup()
 
 
 class Relay:
@@ -420,41 +453,62 @@ class YouTubeStream:
         return {key: metadata[key] for key in ('video_id', 'title', 'artist', 'thumbnail', 'duration_ms', 'is_live') if key in metadata}
 
     def _open_shared_audio(self, cookie_path, video_id, method, byte_range, if_range, release):
-        """Complete shared-session audio before advertising a response length."""
+        """Stream shared-session audio as the downloader produces it."""
         if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
             raise StreamError('invalid_video', 400)
-        with tempfile.TemporaryDirectory(prefix='musicbox-shared-') as directory:
-            path = Path(directory)
-            jar = path / 'cookies.txt'
+        directory = tempfile.TemporaryDirectory(prefix='musicbox-shared-')
+        upstream = None
+        try:
+            jar = Path(directory.name) / 'cookies.txt'
             jar.write_bytes(Path(cookie_path).read_bytes())
-            output = path / 'track.m4a'
+            process = subprocess.Popen([
+                'python', '-m', 'yt_dlp', '--ignore-config', '--js-runtimes', 'node',
+                '--cookies', str(jar), '--no-playlist', '-f', '140', '--max-filesize', '64M',
+                '--socket-timeout', '6', '--retries', '1', '--quiet', '--no-warnings',
+                '--no-simulate', '--fixup', 'never', '--print-to-file',
+                'before_dl:%(filesize)s', '/dev/stderr', '-o', '-',
+                '--', 'https://music.youtube.com/watch?v=' + video_id,
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            upstream = _DownloaderAudio(process, directory)
+            if not select.select([process.stderr], [], [], 20)[0]:
+                raise StreamError('shared_audio_unavailable', 503)
+            size = process.stderr.readline(128).strip()
+            if not size.isdigit():
+                raise StreamError('shared_audio_unavailable', 503)
+            length = int(size)
+            if not 0 < length <= CurrentAudio.MAX_BYTES:
+                raise StreamError('invalid_audio_length', 502)
+            # A newly resolved stream has no strong validator for If-Range.
+            selected_range = byte_range if not if_range else None
             try:
-                subprocess.run([
-                    'python', '-m', 'yt_dlp', '--ignore-config', '--js-runtimes', 'node',
-                    '--cookies', str(jar), '--no-playlist', '-f', '140', '--max-filesize', '64M',
-                    '--socket-timeout', '6', '--retries', '1', '--quiet', '-o', str(output),
-                    '--', 'https://music.youtube.com/watch?v=' + video_id,
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25, check=True)
-                with output.open('rb') as audio:
-                    length = os.fstat(audio.fileno()).st_size
-                    if not 0 < length <= CurrentAudio.MAX_BYTES:
-                        raise StreamError('invalid_audio_length', 502)
-                    etag = '"' + hashlib.file_digest(audio, 'sha256').hexdigest() + '"'
-                    selected_range = byte_range if not if_range or if_range == etag else None
-                    try:
-                        start, end = byte_bounds(selected_range, length)
-                    except ValueError:
-                        raise StreamError('invalid_range', 416, {'Content-Range': f'bytes */{length}'}) from None
-                    cached = CachedResponse(os.dup(audio.fileno()), start, end, length, etag,
-                                            bool(selected_range), method == 'HEAD', lambda: None)
-            except (OSError, subprocess.SubprocessError):
-                raise StreamError('shared_audio_unavailable', 503) from None
-        relay = Relay(cached, b'', release)
-        relay.headers.update({'ETag': etag, 'Cache-Control': 'no-store',
-                              'X-Audio-Delivery': 'youtube-stream', 'X-Audio-Source': 'youtube'})
-        return relay
+                start, end = byte_bounds(selected_range, length)
+            except ValueError:
+                raise StreamError('invalid_range', 416, {'Content-Range': f'bytes */{length}'}) from None
+            upstream.status = 206 if selected_range else 200
+            upstream.headers = {'Content-Type': 'audio/mp4', 'Content-Length': str(end-start+1),
+                                'Accept-Ranges': 'bytes'}
+            if selected_range:
+                upstream.headers['Content-Range'] = f'bytes {start}-{end}/{length}'
+            if method == 'HEAD':
+                first = b''
+            else:
+                upstream.remaining = end + 1
+                skip = start
+                while skip:
+                    skip -= len(upstream.read1(min(skip, 65536)))
+                first = upstream.read1(16384)
+            relay = Relay(upstream, first, release)
+            relay.headers.update({'Cache-Control': 'no-store', 'X-Audio-Delivery': 'youtube-stream',
+                                  'X-Audio-Source': 'youtube'})
+            return relay
+        except BaseException:
+            if upstream is not None:
+                upstream.close()
+            else:
+                directory.cleanup()
+            raise
 
-    def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None):
+    def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None, download=False):
         if audio_track and not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', audio_track):
             raise StreamError('invalid_audio_track', 400)
         cache_video = video_id + ':' + audio_track if audio_track else video_id
@@ -495,8 +549,13 @@ class YouTubeStream:
                         'X-Audio-Delivery':'youtube-stream', 'X-Audio-Source':'current-track'})
                     return relay
             shared = self._shared_cookie_file() if self._shared_cookie_file else None
-            if shared and not audio_track and self.cookie_file() == shared:
+            if shared and not audio_track and (download or self.cookie_file() == shared):
                 return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
+            resolve = self.resolve
+            if download and shared and audio_track and self._fallback_resolver_for:
+                shared_resolver = self._fallback_resolver_for()
+                if shared_resolver is not None:
+                    resolve = shared_resolver.resolve
 
             def media_denied():
                 with self._lock:
@@ -511,7 +570,7 @@ class YouTubeStream:
                     raise StreamError('upstream_media_denied', 503, {'Retry-After': str(max(1, int(until-now+0.999)))})
             ticket = self.current.ticket(cache_video)
             for attempt in range(2):
-                media = self.resolve(video_id, refresh=bool(attempt), **({'audio_track': audio_track} if audio_track else {}))
+                media = resolve(video_id, refresh=bool(attempt), **({'audio_track': audio_track} if audio_track else {}))
                 etag = '"'+hashlib.sha256(
                     f'{video_id}:{media.get("itag")}:{media.get("audio_track", "")}:{media.get("length")}:{media.get("modified")}'.encode()
                 ).hexdigest()+'"'
@@ -554,7 +613,7 @@ class YouTubeStream:
                         original_etag = etag
                         def reopen(offset, last, refresh, original_etag=original_etag):
                             if refresh:
-                                refreshed = self.resolve(video_id, refresh=True, **({'audio_track': audio_track} if audio_track else {}))
+                                refreshed = resolve(video_id, refresh=True, **({'audio_track': audio_track} if audio_track else {}))
                                 refreshed_etag = '"'+hashlib.sha256(
                                     f'{video_id}:{refreshed.get("itag")}:{refreshed.get("audio_track", "")}:{refreshed.get("length")}:{refreshed.get("modified")}'.encode()
                                 ).hexdigest()+'"'

@@ -206,7 +206,7 @@ class StreamRoutes(unittest.TestCase):
     def test_language_selection_is_forwarded_and_download_remains_attachment(self):
         response=self.client.get('/audio/?video_id='+VID+'&audio_track=en.4',headers={**self.headers,'X-MusicBox-Download':'1'})
         self.assertEqual(response.status_code,200)
-        server._youtube_stream_for().open.assert_called_once_with(VID,method='GET',byte_range=None,if_range=None,audio_track='en.4')
+        server._youtube_stream_for().open.assert_called_once_with(VID,method='GET',byte_range=None,if_range=None,audio_track='en.4',download=True)
         self.assertIn('.m4a',response.headers['Content-Disposition'])
         response.close()
 
