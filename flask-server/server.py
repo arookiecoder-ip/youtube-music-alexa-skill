@@ -6493,8 +6493,7 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
     try:
         relay = _youtube_stream_for().open(video_id, method=request.method,
             byte_range=request.headers.get('Range'), if_range=request.headers.get('If-Range'),
-            **({'audio_track': audio_track} if audio_track else {}),
-            **({'download': True} if request.headers.get('X-MusicBox-Download') == '1' else {}))
+            **({'audio_track': audio_track} if audio_track else {}))
     except StreamError as error:
         if confirm and allow_confirmation and error.code == 'track_unavailable':
             with _np_lock:

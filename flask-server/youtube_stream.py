@@ -501,14 +501,16 @@ class YouTubeStream:
             relay.headers.update({'Cache-Control': 'no-store', 'X-Audio-Delivery': 'youtube-stream',
                                   'X-Audio-Source': 'youtube'})
             return relay
-        except BaseException:
+        except BaseException as error:
             if upstream is not None:
                 upstream.close()
             else:
                 directory.cleanup()
+            if isinstance(error, OSError):
+                raise StreamError('shared_audio_unavailable', 503) from None
             raise
 
-    def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None, download=False):
+    def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None):
         if audio_track and not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', audio_track):
             raise StreamError('invalid_audio_track', 400)
         cache_video = video_id + ':' + audio_track if audio_track else video_id
@@ -531,6 +533,26 @@ class YouTubeStream:
                 self.global_slots.release()
         upstream = None
         try:
+            shared = self._shared_cookie_file() if self._shared_cookie_file else None
+            account_cookie = self.cookie_file() if shared else None
+            if shared and not audio_track:
+                try:
+                    return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
+                except StreamError as error:
+                    if error.status not in (502, 503) or not account_cookie or account_cookie == shared:
+                        raise
+
+            resolve = self.resolve
+            if shared and audio_track and self._fallback_resolver_for:
+                shared_resolver = self._fallback_resolver_for()
+                if shared_resolver is not None:
+                    def resolve(video_id, **options):
+                        try:
+                            return shared_resolver.resolve(video_id, **options)
+                        except StreamError as error:
+                            if error.code != 'authentication_required' or not account_cookie or account_cookie == shared:
+                                raise
+                            return self._active_resolver().resolve(video_id, **options)
             try:
                 cached = self.current.open(cache_video, byte_range, if_range, method=='HEAD')
             except ValueError:
@@ -548,14 +570,6 @@ class YouTubeStream:
                     relay.headers.update({'ETag':cached.headers['ETag'], 'Cache-Control':'no-store',
                         'X-Audio-Delivery':'youtube-stream', 'X-Audio-Source':'current-track'})
                     return relay
-            shared = self._shared_cookie_file() if self._shared_cookie_file else None
-            if shared and not audio_track and (download or self.cookie_file() == shared):
-                return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
-            resolve = self.resolve
-            if download and shared and audio_track and self._fallback_resolver_for:
-                shared_resolver = self._fallback_resolver_for()
-                if shared_resolver is not None:
-                    resolve = shared_resolver.resolve
 
             def media_denied():
                 with self._lock:
