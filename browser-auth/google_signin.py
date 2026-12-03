@@ -487,11 +487,21 @@ def open_signin(page, url=SIGNIN_URL, wait_seconds=12):
     """Land on the identifier screen, or report the state we actually reached."""
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     deadline = time.time() + wait_seconds
+    chose_other_account = False
     while time.time() < deadline:
         state = read_page_state(page)
         outcome = classify_page(state)
         if outcome not in (UNSUPPORTED, TIMEOUT):
             return state, outcome
+        url = urlparse(page.url)
+        if (not chose_other_account and url.scheme == "https"
+                and url.hostname == "accounts.google.com"
+                and url.path.endswith("/accountchooser")):
+            other = page.get_by_text("Use another account", exact=True).first
+            if other.is_visible():
+                other.click(timeout=3000)
+                chose_other_account = True
+                deadline = time.time() + wait_seconds
         time.sleep(0.25)
     return read_page_state(page), TIMEOUT
 
