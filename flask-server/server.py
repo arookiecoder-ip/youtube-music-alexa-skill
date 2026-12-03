@@ -2363,7 +2363,7 @@ def _save_server_session(headers, cookies):
     if not path:
         raise ValueError('The server identity has no credential path')
     from ytmusicapi.auth.browser import setup_browser
-    promote_browser_headers(headers, path, setup_browser, lambda candidate: YTMusic(auth=candidate, requests_timeout=10))
+    promote_browser_headers(headers, path, setup_browser, lambda candidate: YTMusic(auth=candidate))
     if cookies:
         _write_server_cookie_jar(cookies)
     else:
