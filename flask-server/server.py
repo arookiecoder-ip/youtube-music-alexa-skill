@@ -52,6 +52,13 @@ _global_audio_slots = threading.BoundedSemaphore(max(1, int(os.environ.get("AUDI
 
 _youtube_resolvers = _YouTubeResolverPool(limit=_YOUTUBE_STREAM_LIMIT)
 
+def _account_audio_cookie_path(identity):
+    if identity == _SERVER_IDENTITY:
+        return None
+    path = _download_cookie_path(identity)
+    return path if download_cookies.is_usable(path) else None
+
+
 _youtube_streams = _YouTubeStreamPool(
     lambda identity: YouTubeStream(
         lambda: Supporting.get_ytdlp_cookies_file(identity),
@@ -60,7 +67,10 @@ _youtube_streams = _YouTubeStreamPool(
         # song uses the worker for the new jar, and the old worker stays warm for
         # whoever is still on it until the LRU drops it.
         resolver_for=lambda: _youtube_resolvers.get(
-            Supporting.get_ytdlp_cookies_file(identity))),
+            _account_audio_cookie_path(identity) or Supporting.get_ytdlp_cookies_file(identity)),
+        fallback_resolver_for=lambda: (
+            _youtube_resolvers.get(path) if (path := _server_cookie_fallback()) else None
+        ) if identity != _SERVER_IDENTITY else None),
     limit=_YOUTUBE_STREAM_LIMIT, enabled=lambda: _YOUTUBE_STREAMING_ENABLED, global_limit=max(1, int(os.environ.get("AUDIO_GLOBAL_STREAMS", "8"))))
 
 

@@ -336,7 +336,7 @@ class YouTubeStream:
 
     def __init__(self, cookie_file, enabled=False, worker=None, timeout=15,
                  opener=None, popen=subprocess.Popen, capacity=8, current=None,
-                 resolver=None, resolver_for=None, global_slots=None):
+                 resolver=None, resolver_for=None, global_slots=None, fallback_resolver_for=None):
         self.enabled, self.cookie_file = enabled, cookie_file
         self._worker, self._timeout, self._popen = worker, timeout, popen
         self.opener = opener or urllib.request.build_opener(
@@ -348,6 +348,7 @@ class YouTubeStream:
         self.current = current or CurrentAudio()
         self._resolver = resolver
         self._resolver_for = resolver_for
+        self._fallback_resolver_for = fallback_resolver_for
         self._owns_resolver = resolver is None and resolver_for is None
         self._active = {}
         self._media_denials = {}
@@ -399,7 +400,17 @@ class YouTubeStream:
             atexit.unregister(resolver.close)
 
     def resolve(self, video_id=None, refresh=False, audio_track=None):
-        return self._active_resolver().resolve(video_id, refresh=refresh, **({'audio_track': audio_track} if audio_track else {}))
+        primary = self._active_resolver()
+        options = {'audio_track': audio_track} if audio_track else {}
+        try:
+            return primary.resolve(video_id, refresh=refresh, **options)
+        except StreamError as error:
+            if error.code != 'authentication_required' or self._fallback_resolver_for is None:
+                raise
+            fallback = self._fallback_resolver_for()
+            if fallback is None or fallback is primary:
+                raise
+            return fallback.resolve(video_id, refresh=refresh, **options)
 
     def metadata(self, video_id):
         """Public metadata only; signed transport URLs never leave the relay."""
