@@ -129,3 +129,56 @@ def test_queue_prepares_only_immediate_echo_successor_and_skips_stale_jobs():
         output['playback_output'] = 'phone'
         server._prewarm_queue_audio(queue, 0)
         submit.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['reload', 'capability', 'intent', 'output', 'token'])
+def test_playlist_reload_preserves_delivery_only_for_same_playback(change):
+    cache = EchoHLS()
+    output = dict(playback_output='alexa', output_token='lease', output_serial='echo')
+    url = f'/proxy/?video_id={VID}&cap=signed&hls=audio.m3u8'
+    current = 'BBBBBBBBBBB'
+    state = dict(video_id=current, playing=True, playback_confirmed=True, duration_ms=9000,
+                 queue=[dict(video_id=current), dict(video_id=VID, title='Next')], queue_index=0,
+                 alexa_token='attempt', alexa_intent_at=10, queue_web_dirty=False)
+    def fetch(path, method='GET'):
+        with server.app.test_request_context(path, method=method,
+                                             environ_overrides={'musicbox.echo_capability': True}):
+            return server.proxy_stream().get_data()
+
+    with (patch.object(server, '_echo_hls', cache), patch.object(server, '_prefetched_next', None),
+          patch.object(server, '_multiuser_layer', None),
+          patch.object(server._playback_output, 'snapshot', return_value=output),
+          patch.object(server._playback_output, 'wait_released'),
+          patch.object(server, '_bg_thread'), patch.object(server, '_notify_sse'),
+          patch.object(server, '_record_listen'), patch.object(server.time, 'sleep'),
+          patch.object(server, '_schedule_play_dispatch') as dispatch,
+          patch.dict(server._now_playing, state, clear=True)):
+        cache.entries[server._audio_job_key(VID)] = Playlist(
+            ('#EXTM3U', '0.ts', '1.ts', '#EXT-X-ENDLIST'),
+            {'0.ts': b'first', '1.ts': b'second'}, time.monotonic()+90)
+        fetch(url)
+        fetch(url + '&segment=0.ts', 'HEAD')
+        assert not server._prefetched_next['delivered']
+        assert fetch(url + '&segment=0.ts') == b'first'
+        assert server._prefetched_next['delivered']
+        delivered_at = server._prefetched_next['at']
+        if change == 'capability':
+            url = url.replace('cap=signed', 'cap=reissued')
+        elif change == 'intent':
+            server._now_playing['alexa_intent_at'] += 1
+        elif change == 'output':
+            output['output_token'] = 'replacement'
+        elif change == 'token':
+            server._now_playing['alexa_token'] = 'replay'
+        fetch(url)
+        if change != 'reload':
+            assert not server._prefetched_next['delivered']
+            return
+        assert server._prefetched_next['at'] == delivered_at
+        assert fetch(url + '&segment=1.ts') == b'second'
+        assert server._now_playing['video_id'] == current
+        server._now_playing.update(playing=False, _alexa_finished_token='attempt')
+        server._promote_after_finish(current)
+        dispatch.assert_not_called()
+        assert server._now_playing['video_id'] == VID
+        assert server._now_playing['playing']

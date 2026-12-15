@@ -6270,6 +6270,17 @@ async def find_stream_list():
     return jsonify(response)
 
 
+def _prefetch_owner_locked():
+    return (_current_identity(), _playback_output.snapshot()['output_token'],
+            _now_playing.get('video_id'), _now_playing.get('alexa_token'),
+            _now_playing.get('alexa_intent_at'))
+
+
+def _stream_capability_digest():
+    cap = request.args.get('cap')
+    return hashlib.sha256(cap.encode()).digest() if cap else None
+
+
 @app.route("/proxy/", methods=["GET"])
 def proxy_stream():
     video_id = request.args.get("video_id")
@@ -6288,7 +6299,7 @@ def proxy_stream():
         payload = playlist and playlist.segments.get(request.args['segment'])
         if not payload:
             return error_response('Segment expired', 410)
-        delivery = hashlib.sha256(request.args['cap'].encode()).digest()
+        delivery = _stream_capability_digest()
         segment = SegmentRelay(payload, lambda: _echo_hls.first_delivery(playlist, delivery))
         return _serve_youtube_stream(video_id, confirm=True, cancellable=True, segment=segment)
     _playback_output.wait_released(output['output_token'])
@@ -6303,7 +6314,16 @@ def proxy_stream():
         # short timeout), this is the only record of what actually plays next.
         global _prefetched_next
         with _np_lock:
-            _prefetched_next = {'video_id': video_id, 'at': time.time(), 'delivered': False}
+            # Alexa reloads the playlist after it has already buffered segments.
+            # First-byte confirmation runs once per capability, so a reload
+            # must not erase delivery or extend the age of that evidence.
+            owner = _prefetch_owner_locked()
+            capability = _stream_capability_digest()
+            previous = _prefetched_next or {}
+            if (previous.get('video_id') != video_id or previous.get('owner') != owner
+                    or previous.get('capability') != capability):
+                _prefetched_next = dict(video_id=video_id, at=time.time(), delivered=False,
+                                        owner=owner, capability=capability)
         sys.stderr.write(f"[np] proxy prefetch ignored: current={current_video_id} requested={video_id}\n")
         sys.stderr.flush()
     elif video_id != current_video_id:
@@ -6513,6 +6533,7 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
     with _np_lock:
         echo_output_token = _playback_output.snapshot()['output_token'] if confirm else None
         echo_intent = _now_playing.get('alexa_intent_at') if confirm else None
+    capability = _stream_capability_digest() if confirm else None
     allow_confirmation = confirm
     if confirm and _multiuser_layer is not None and request.args.get('cap'):
         revision = _multiuser_layer.alexa_identity.stream_control_revision(request.args['cap'], video_id)
@@ -6575,6 +6596,8 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
                     if confirm:
                         with _np_lock:
                             if (_prefetched_next and _prefetched_next.get('video_id') == video_id
+                                    and _prefetched_next.get('capability') == capability
+                                    and ('owner' not in _prefetched_next or _prefetched_next['owner'] == _prefetch_owner_locked())
                                     and video_id != _now_playing.get('video_id')):
                                 _prefetched_next['delivered'] = True
                             pending = _now_playing.get('_alexa_pending') or {}
@@ -6857,7 +6880,8 @@ def _promote_next_track(reason, position_ms=0):
         queue = list(_now_playing.get('queue') or [])
         cur_id = _now_playing.get('video_id')
         pf = dict(_prefetched_next) if _prefetched_next else None
-    with _np_lock:
+        if pf and 'owner' in pf and pf['owner'] != _prefetch_owner_locked():
+            pf = None
         pending = _now_playing.get('_alexa_pending')
         if pending and pending.get('current_video') == cur_id and pf:
             expected = _resolve_next_track(queue, cur_id, _now_playing.get('queue_index'))
