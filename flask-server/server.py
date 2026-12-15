@@ -14,6 +14,7 @@ from status_monitor import Metrics, CachedCollector, file_info, system_snapshot
 from playback_failover import PlaybackFailoverBudget
 from alexa_playback_errors import authentication_failure as _alexa_auth_error
 from audio_jobs import AudioJobs
+from echo_hls import EchoHLS, SegmentRelay
 from youtube_stream import Resolver, YouTubeStream, StreamError, warm_shared_downloader
 from playback_contract import restore_snapshot
 from player_state import (IDENTITY as _PLAYER_IDENTITY, PlayerStateRegistry as _PlayerStateRegistry,
@@ -1757,6 +1758,8 @@ def _check_rate_limit():
     if (path == '/api/app/events/snapshot' and request.remote_addr == '127.0.0.1'
             and request.headers.get('X-MusicBox-Internal-Snapshot') == '1'):
         return None
+    if group == 'proxy' and request.args.get('segment') and request.args.get('hls'):
+        group = 'cached_audio'
     if group == 'audio':
         group = _audio_delivery_rate_group(request.args.get('video_id'), request.headers.get('X-MusicBox-Download') == '1')
     max_req, window = _RATE_LIMITS.get(group, _RATE_LIMITS['default'])
@@ -2924,6 +2927,8 @@ def _rate_limit_group(path: str) -> str:
 
 
 
+_echo_hls = EchoHLS()
+_hls_jobs = AudioJobs(workers=2, prefetch_workers=1, prefetch_capacity=3)
 _RESOLVE_CONCURRENCY = 4
 _PREFETCH_CONCURRENCY = 2
 _audio_jobs = AudioJobs(workers=_RESOLVE_CONCURRENCY, prefetch_workers=_PREFETCH_CONCURRENCY)
@@ -4786,7 +4791,7 @@ def _current_queue_for_video(video_id):
 
 
 def _prewarm_queue_audio(queue, current_index=0, limit=4):
-    """Prepare upcoming stream URLs, never their audio bytes."""
+    """Prepare upcoming URLs and a single optional Echo playlist."""
     if _ytdlp_rate_limited():
         return 0
     generation = _current_playback_generation()
@@ -4797,6 +4802,13 @@ def _prewarm_queue_audio(queue, current_index=0, limit=4):
         video_id = queue[(current_index + offset) % len(queue)].get('video_id', '')
         if _valid_video_id(video_id):
             _ensure_audio_ready_for_play(video_id, generation=generation, prefetch=True)
+            if (offset == 1 and current_index + 1 < len(queue) and _YOUTUBE_STREAMING_ENABLED
+                    and _echo_hls.enabled and _multiuser_layer is not None
+                    and _playback_output.snapshot()['playback_output'] == 'alexa'):
+                key = _audio_job_key(video_id)
+                _hls_jobs.submit(key, lambda key=key: _echo_hls.prepare(
+                    key, lambda: _youtube_stream_for(key[0]).open(key[1]),
+                    lambda: _generation_superseded(generation)), prefetch=True)
             warmed += 1
     return warmed
 
@@ -5521,7 +5533,10 @@ class Supporting:
                                 if intent and _now_playing.get('video_id') == video_id else None)
                 cap = _multiuser_layer.alexa_identity.stream_token(user_id, video_id, binding=binding,
                                                                  control_revision=revision)
-                return {'audio_url': f"{base}/proxy/?video_id={video_id}&cap={quote(cap)}"}
+                url = f"{base}/proxy/?video_id={video_id}&cap={quote(cap)}"
+                if _echo_hls.get(_audio_job_key(video_id), pin=True):
+                    url += '&hls=audio.m3u8'
+                return {'audio_url': url}
             key_param = f"&key={API_KEY}" if API_KEY else ""
             return {'audio_url': f"{base}/proxy/?video_id={video_id}{key_param}"}
         url = await asyncio.to_thread(Supporting.resolve_direct_url, video_id)
@@ -6266,6 +6281,16 @@ def proxy_stream():
     output = _playback_output.snapshot()
     if output['playback_output'] == 'phone':
         return error_response('Phone owns playback; stale Echo stream ignored.', 409)
+    if 'segment' in request.args:
+        if request.args.get('hls') != 'audio.m3u8' or not request.environ.get('musicbox.echo_capability'):
+            return error_response('Invalid segment request', 403)
+        playlist = _echo_hls.get(_audio_job_key(video_id), pin=True)
+        payload = playlist and playlist.segments.get(request.args['segment'])
+        if not payload:
+            return error_response('Segment expired', 410)
+        delivery = hashlib.sha256(request.args['cap'].encode()).digest()
+        segment = SegmentRelay(payload, lambda: _echo_hls.first_delivery(playlist, delivery))
+        return _serve_youtube_stream(video_id, confirm=True, cancellable=True, segment=segment)
     _playback_output.wait_released(output['output_token'])
     # Track playback state. Check queue first for instant metadata.
     with _np_lock:
@@ -6319,6 +6344,12 @@ def proxy_stream():
     if not _get_now_playing().get('duration_ms'):
         _bg_thread(_lookup_and_update_np, args=(video_id,))
     _bg_thread(_refresh_radio_queue, args=(video_id,))
+    if request.args.get('hls') == 'audio.m3u8' and request.environ.get('musicbox.echo_capability'):
+        playlist = _echo_hls.get(_audio_job_key(video_id), pin=True)
+        if playlist:
+            url = f"/proxy/?video_id={video_id}&cap={quote(request.args['cap'])}&hls=audio.m3u8"
+            return Response(playlist.manifest(url), mimetype='application/vnd.apple.mpegurl',
+                            headers={'Cache-Control': 'private, no-store'})
     return _serve_youtube_stream(video_id, confirm=True, cancellable=True)
 
 
@@ -6474,7 +6505,7 @@ def _stream_superseded(video_id) -> bool:
 
 
 
-def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None, audio_track=None):
+def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None, audio_track=None, segment=None):
     generation = _current_playback_generation()
     started = time.monotonic()
     # Snapshot before resolution/open: a pause or handoff during that network
@@ -6491,7 +6522,7 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
             allow_confirmation = False
     stream_identity = _current_identity()
     try:
-        relay = _youtube_stream_for().open(video_id, method=request.method,
+        relay = segment or _youtube_stream_for().open(video_id, method=request.method,
             byte_range=request.headers.get('Range'), if_range=request.headers.get('If-Range'),
             **({'audio_track': audio_track} if audio_track else {}))
     except StreamError as error:
@@ -6539,18 +6570,23 @@ def _serve_youtube_stream(video_id, confirm=False, cancellable=False, meta=None,
                 if (cancellable and _generation_superseded(generation)
                         and _stream_superseded(video_id)):
                     return
-                if first and block:
+                if first and block and (segment is None or segment.first_delivery()):
                     first = False
                     if confirm:
                         with _np_lock:
                             if (_prefetched_next and _prefetched_next.get('video_id') == video_id
                                     and video_id != _now_playing.get('video_id')):
                                 _prefetched_next['delivered'] = True
+                            pending = _now_playing.get('_alexa_pending') or {}
+                            if (pending.get('next_video') == video_id
+                                    and pending.get('intent_at') == echo_intent
+                                    and pending.get('output_token') == echo_output_token):
+                                pending['audio_delivered'] = True
                     if allow_confirmation:
                         _confirm_stream_delivery(video_id)
                     # A next-track Echo prefetch must not replace the song
                     # still playing. URL preparation and HEAD never get here.
-                    if request_download is False:
+                    if request_download is False and segment is None:
                         with _np_lock:
                             if _now_playing.get('video_id') == video_id:
                                 _youtube_stream_for().current.activate(video_id)
@@ -10432,7 +10468,10 @@ def alexa_state_event():
             if 'volume' in body:
                 _record_volume_state(body.get('serial'), body.get('volume'), notify=True)
             _notify_sse()
-            item = reconciliation['queue'][reconciliation['queue_index']]
+            queue, index = reconciliation['queue'], reconciliation['queue_index']
+            if index + 1 < len(queue):
+                _bg_thread(_prewarm_queue_audio, args=(queue, index))
+            item = queue[index]
             if queued_offset < 5000 and not _jam_guest():
                 _record_listen(item['video_id'], item.get('title', ''), item.get('artist', ''), _thumbnail_url(item.get('thumbnail')))
             if not int(item.get('duration_ms') or 0):
@@ -10992,6 +11031,7 @@ def alexa_state_event():
     elif event == 'finished':
         with _np_lock:
             _now_playing['_alexa_finished_token'] = event_token
+            _now_playing['_alexa_finished_at'] = time.time()
             prev_video_id = _now_playing.get('video_id')
             finish_intent = _now_playing.get('alexa_intent_at')
             finish_output = _playback_output.snapshot()['output_token']
@@ -11397,6 +11437,24 @@ def alexa_now_playing():
     # fallback keeps the bar in sync just like the live stream does.
     with _np_lock:
         snapshot = _np_snapshot(serial, retain_errors=request.args.get('error_events') == '1')
+        # Only offer a lyrics transition for this account's actually buffered
+        # queue occurrence. Never advance playback based on a duration estimate.
+        pending = _now_playing.get('_alexa_pending') or {}
+        if (not is_jam and pending.get('audio_delivered')
+                and snapshot.get('playback_output') == 'alexa'
+                and not snapshot.get('playing') and not snapshot.get('playback_processing')
+                and pending.get('token') and pending['token'] == _now_playing.get('_alexa_finished_token')
+                and 0 <= time.time() - _now_playing.get('_alexa_finished_at', 0) < 3
+                and pending.get('current_video') == snapshot['video_id']
+                and pending.get('current_index') == snapshot['queue_index']
+                and pending.get('token') == _now_playing.get('alexa_token')
+                and pending.get('intent_at') == _now_playing.get('alexa_intent_at')
+                and pending.get('output_token') == snapshot.get('output_token')
+                and pending.get('queue_signature') == _alexa_queue_signature_locked()
+                and pending.get('next_video') != snapshot['video_id']
+                and 0 <= time.time() - pending.get('at', 0) < _PREFETCH_MAX_AGE):
+            snapshot['buffered_next_video'] = pending['next_video']
+            snapshot['boundary_elapsed_ms'] = int((time.time() - _now_playing['_alexa_finished_at']) * 1000)
         if request.args.get('queue_version') == str(snapshot['queue_version']):
             snapshot.pop('queue', None)
         return jsonify(_jam_safe_now_playing(snapshot) if is_jam else snapshot)

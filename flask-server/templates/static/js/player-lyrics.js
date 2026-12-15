@@ -189,9 +189,11 @@
     if (fullscreen && (section.hidden || !document.body.classList.contains('now-playing-route'))) setFullscreen(false);
   }).observe(section, { attributes: true, attributeFilter: ['hidden'] });
 
+  // Only explicit tab actions change selection, even while a new track loads.
   function select(lyrics) {
     seekSelection = null;
     selected = lyrics && !tab.disabled;
+    if (!selected && !data?.lines?.length && !data?.text?.trim()) tab.disabled = true;
     tab.setAttribute('aria-selected', String(selected)); queueTab.setAttribute('aria-selected', String(!selected));
     tab.tabIndex = selected ? 0 : -1; queueTab.tabIndex = selected ? -1 : 0;
     panel.hidden = !selected; queue.hidden = selected;
@@ -325,12 +327,19 @@
     romanizeButton.setAttribute('aria-label','Show lyrics in English letters');
     romanizeButton.disabled = !content.some(supportsRomanization);
     romanizeButton.title = romanizeButton.disabled ? 'English-letter conversion is not needed or unavailable for this script' : 'Show words in English letters';
-    tab.disabled = !content.some(line => typeof line === 'string' && line.trim());
-    tab.title = tab.disabled ? 'Lyrics unavailable for this song' : 'Show lyrics';
+    const unavailable = !content.some(line => typeof line === 'string' && line.trim());
+    tab.disabled = unavailable && !selected;
+    tab.title = unavailable ? 'Lyrics unavailable for this song' : 'Show lyrics';
     $('np-lyrics-timing-note').hidden = timed.length > 0;
     $('np-lyrics-credit').textContent = result.source || '';
     if (fullscreen) renderFullscreenLyrics();
-    if (tab.disabled) { select(false); return; }
+    if (unavailable) {
+      $('np-lyrics-timing-note').hidden = true;
+      lines.textContent = 'Lyrics unavailable for this song.';
+      romanizeButton.hidden = true;
+      return;
+    }
+    if (!fullscreen) romanizeButton.hidden = !selected;
     const fragment = document.createDocumentFragment();
     content.forEach((text, index) => {
       const line = document.createElement(timed.length ? 'button' : 'p');
@@ -340,7 +349,7 @@
         line.type = 'button'; line.title = 'Play from this line';
         const lineVideo = video;
         line.onclick = async () => {
-          if (lineVideo !== video || !window.progress?.seekTo) return;
+          if (lineVideo !== video || preview || !window.progress?.seekTo) return;
           followAfter = 0;
           const position = timed[index].start_ms;
           const selection = { index, position, pending: true, expires: performance.now() + 8000 };
@@ -361,7 +370,7 @@
       fragment.append(line);
     });
     lines.append(fragment); panel.classList.toggle('untimed', !timed.length);
-    panel.scrollTop = 0;
+    panel.scrollTo({top:0, behavior:'instant'});
     tick();
   }
   let timingRetryAt = 0;
@@ -376,33 +385,96 @@
       paint(result);
     } catch (_) { /* Keep the plain lyrics available. */ }
   }
-  async function trackChanged() {
-    const next = window.__appState?._currentTrack?.video_id || '';
+  const pending = new Map();
+  function loadLyrics(id) {
+    if (cache.has(id)) return Promise.resolve(cache.get(id));
+    if (!pending.has(id)) {
+      const request = window.api('/api/track/' + encodeURIComponent(id) + '/lyrics')
+        .then(result => {
+          if (result.lines?.length || result.text?.trim()) cache.set(id, result);
+          if (cache.size > 20) cache.delete(cache.keys().next().value);
+          return result;
+        }).finally(() => pending.delete(id));
+      pending.set(id, request);
+    }
+    return pending.get(id);
+  }
+
+  let warmTimer, warmId = '';
+  window.warmNextTrack = (items, index) => {
+    const item = index >= 0 ? items[index + 1] : null;
+    const id = item?.video_id || '';
+    if (id === warmId) return;
+    clearTimeout(warmTimer);
+    warmId = id;
+    if (!id || id === video || navigator.connection?.saveData) return;
+    warmTimer = setTimeout(() => {
+      if (id === video) return;
+      window.preloadNowPlayingArtwork?.(item);
+      loadLyrics(id).catch(() => {}); // Foreground playback retries failed preloads.
+    }, 400);
+  };
+
+  // Alexa starts buffered audio before its PlaybackStarted callback arrives.
+  // Bridge only that brief gap with cached lyrics. Playback, queue and artwork
+  // remain authoritative, and an unconfirmed transition expires once.
+  let preview = null, previewTimer;
+  function trackChanged() {
+    clearTimeout(previewTimer);
+    preview = null;
+    changeLyrics(window.__appState?._currentTrack?.video_id || '');
+  }
+  window.syncLyricsBoundary = np => {
+    const next = np.buffered_next_video;
+    const elapsed = np.boundary_elapsed_ms;
+    if (!next || next === np.video_id || np.video_id !== window.__appState?._currentTrack?.video_id ||
+        np.playback_output !== 'alexa' || np.playing || np.playback_processing || np.handoff_pending ||
+        !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 3000 || !cache.has(next) ||
+        window.browserPlayback?.owns()) {
+      if (preview) trackChanged();
+      return;
+    }
+    if (preview?.next === next || (!selected && !fullscreen)) return;
+    clearTimeout(previewTimer);
+    preview = { next, end: performance.now() - elapsed };
+    previewTimer = setTimeout(trackChanged, 3000 - elapsed);
+    changeLyrics(next);
+  };
+  async function changeLyrics(next) {
     if (next === video) return;
     video = next; const request = ++revision;
     timingRetryAt = performance.now() + 60000;
-    data = null; active = -1; tab.disabled = true; select(false); lines.replaceChildren();
+    data = null; active = -1; seekSelection = null; followAfter = 0;
+    panel.classList.remove('lyric-seek');
+    lines.replaceChildren();
+    panel.scrollTo({top:0, behavior:'instant'});
+    $('np-lyrics-credit').textContent = '';
+    $('np-lyrics-timing-note').hidden = true;
+    romanizeButton.disabled = true;
+    tab.disabled = !selected;
+    if (selected) lines.textContent = 'Loading lyrics…';
     if (fullscreen) renderFullscreenLyrics();
-    if (!video) return;
+    if (!video) { lines.replaceChildren(); return; }
     try {
-      const result = cache.get(video) || await window.api('/api/track/' + encodeURIComponent(video) + '/lyrics');
-      if (request !== revision) return;
-      if (result.lines?.length) cache.set(video, result);
-      if (cache.size > 20) cache.delete(cache.keys().next().value);
-      paint(result);
-    } catch (_) { if (request === revision) { tab.disabled = true; tab.title = 'Lyrics unavailable for this song'; } }
+      const result = await loadLyrics(video);
+      if (request === revision) paint(result);
+    } catch (_) {
+      if (request === revision) paint({});
+    }
   }
   let frame = 0;
   let lastScrollCheck = -Infinity;
   function tick(seekPosition) {
     if ((!selected && !fullscreen) || document.hidden || !data?.lines?.length) return;
     const local = window.browserPlayback;
-    const position = seekPosition ?? (local?.owns() ? local.audio.currentTime * 1000 : window.progress?.livePosition?.());
+    let position = preview ? Math.max(0, performance.now() - preview.end) :
+      seekPosition ?? (local?.owns() ? local.audio.currentTime * 1000 : window.progress?.livePosition?.());
     if (!Number.isFinite(position)) return;
-    if (seekSelection && !seekSelection.pending &&
-        (Math.abs(position - seekSelection.position) < 500 || performance.now() >= seekSelection.expires)) {
+    if (seekSelection && (performance.now() >= seekSelection.expires ||
+        (!seekSelection.pending && Math.abs(position - seekSelection.position) < 500))) {
       seekSelection.confirmed = true;
     }
+    if (seekSelection && !seekSelection.confirmed) position = seekSelection.position;
     let next = -1;
     for (let i = 0; i < data.lines.length; i++) { if (position >= data.lines[i].start_ms) next = i; else break; }
     if (seekSelection && !seekSelection.confirmed) next = seekSelection.index;

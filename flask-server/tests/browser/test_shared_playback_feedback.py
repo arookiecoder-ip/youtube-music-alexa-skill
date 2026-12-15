@@ -18,7 +18,7 @@ def test_background_playback_requests_never_hold_foreground_loading():
         }''')
         page.add_script_tag(path=str(STATIC / 'js/api.js'))
         page.evaluate('''() => {
-            window.requests = ['/api/app/devices/', '/api/app/output/', '/api/app/queue/'].map(url => api(url, {}));
+            window.requests = ['/api/track/AAAAAAAAAAA/artwork', '/api/track/AAAAAAAAAAA/lyrics', '/api/app/devices/', '/api/app/output/', '/api/app/queue/'].map(url => api(url, {}));
         }''')
         page.wait_for_timeout(80)
         expect(page.locator('#top-progress-bar')).not_to_have_class('loading')
@@ -27,7 +27,7 @@ def test_background_playback_requests_never_hold_foreground_loading():
         page.evaluate("async () => { pending['/alexa/search/?q=test'](); await search; }")
         expect(page.locator('#top-progress-bar')).not_to_have_class('loading')
         page.evaluate('''async () => {
-            for (const url of ['/api/app/devices/', '/api/app/output/', '/api/app/queue/']) pending[url]();
+            for (const finish of Object.values(pending)) finish();
             await Promise.all(requests);
         }''')
         browser.close()

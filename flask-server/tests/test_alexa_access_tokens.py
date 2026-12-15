@@ -71,6 +71,29 @@ class AlexaAccessTokenTests(SecondFactorDoorTestBase):
         self.access.rotate(user['id'])
         self.assertIsNone(identity.stream_user(cap,'AAAAAAAAAAA'))
 
+    def test_hls_segment_rechecks_live_capability_on_every_request(self):
+        from echo_hls import Playlist
+        user, credential = self.access.authenticate(self.headers)
+        video = 'AAAAAAAAAAA'
+        cap = self.layer.alexa_identity.stream_token(user['id'], video, credential)
+        path = f'/proxy/?video_id={video}&cap={cap}&hls=audio.m3u8&segment=0.ts'
+        server = self.server
+        identity = server._player_identity_for_user_id(user['id'])
+        slot = server._PLAYER_IDENTITY.set(identity)
+        try:
+            server._playback_output.alexa('echo',wait=False)
+            server._now_playing.update(video_id=video,playing=True,playback_confirmed=True)
+            playlist = Playlist((), {'0.ts': b'echo'}, time.monotonic()+60)
+            with mock.patch.dict(server._echo_hls.entries, {(identity, video):playlist}):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, b'echo')
+                self.assertEqual(self.client.get(path.replace(video,'BBBBBBBBBBB')).status_code, 401)
+                self.access.rotate(user['id'])
+                self.assertEqual(self.client.get(path).status_code, 401)
+        finally:
+            server._PLAYER_IDENTITY.reset(slot)
+
     def test_rotation_revokes_old_requests_and_existing_audio_urls(self):
         user, credential = self.access.authenticate(self.headers)
         cap = self.layer.alexa_identity.stream_token(user['id'], 'AAAAAAAAAAA', credential)
@@ -464,7 +487,12 @@ class AlexaAccessTokenTests(SecondFactorDoorTestBase):
     def test_launch_never_consumes_completed_or_old_or_queue_sync_intents(self):
         for options in ({'processing':False},{'age':31},{'kind':'queue_sync:old'}):
             response,remaining=self.launch(**options)
-            self.assertNotIn('control',response.json)
+            if options.get('kind') == 'queue_sync:old':
+                # A recent processing intent without a playable arm explicitly
+                # silences the late launch so the skill cannot resume old audio.
+                self.assertEqual(response.json.get('control'), {'kind':'cancelled'})
+            else:
+                self.assertNotIn('control',response.json)
             self.assertIsNotNone(remaining)
 
     def test_revoked_launch_cannot_consume_an_armed_selection(self):

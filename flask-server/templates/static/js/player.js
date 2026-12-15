@@ -697,6 +697,7 @@ const progress = window.progress = (function () {
   let pendingSince = 0;      // when resetPending() started waiting
   // Snapshot history lets every open client show the same processing feedback
   // for playback started elsewhere (another browser, mobile PWA, or Alexa).
+  let lastEchoOutput = null;
   let activeVideoId = null;
   let lastKnownVideoId = null;
   let lastSnapshotPlaying = null;
@@ -769,13 +770,24 @@ const progress = window.progress = (function () {
     return Math.max(0, p);
   }
 
-  function anchorFromSnapshot(np) {
+  function anchorFromSnapshot(np, continuous = false) {
+    const previous = livePosition();
     positionMs = Number(np.position_ms) || 0;
     anchorClientMs = performance.now();
     const echoPlaying = np.playback_output === 'alexa' && np.playing === true &&
       np.playback_confirmed === true && !np.playback_processing && !np.handoff_pending;
     clockAdjustmentMs = echoPlaying ? Math.max(-1200, Math.min(1200, Number(np.clock_adjustment_ms) || 0)) : 0;
     clockAdjustmentDurationMs = echoPlaying ? Math.max(0, Math.min(4000, Number(np.clock_adjustment_duration_ms) || 0)) : 0;
+    // Blend small relay corrections into the same clock used by words and timer.
+    // Real seeks, handoffs, new tracks and large corrections still snap.
+    const drift = positionMs - previous;
+    if (continuous && echoPlaying && Math.abs(drift) <= 1200) {
+      positionMs = previous;
+      clockAdjustmentMs += drift;
+    }
+    if (clockAdjustmentMs) {
+      clockAdjustmentDurationMs = Math.max(clockAdjustmentDurationMs, Math.abs(clockAdjustmentMs) / .3);
+    }
   }
 
   function paint() {
@@ -818,6 +830,9 @@ const progress = window.progress = (function () {
     const incomingVideoId = np && np.video_id ? String(np.video_id) : '';
     const isConfirmed = !!(np && np.playback_confirmed);
     const knownVideoId = activeVideoId || lastKnownVideoId;
+    const echoOutput = np?.playback_output === 'alexa' ? (np.output_token || 'alexa') : null;
+    const sameEcho = echoOutput && echoOutput === lastEchoOutput;
+    lastEchoOutput = echoOutput;
 
     // The backend marker covers freshly opened clients and all device-originated
     // transitions. Keep the heuristic below as a compatibility fallback for
@@ -937,11 +952,13 @@ const progress = window.progress = (function () {
         // so the next (fresher) anchor still triggers a re-check.
         lastServerAnchor = serverAnchor;
       } else {
+        const continuous = sameEcho && playing && !seekPending && !localSeekUntil &&
+          incomingVideoId === knownVideoId && anchorClientMs !== null;
         localSeekUntil = 0;
         seekPending = false;
         clearTimeout(seekPendingTimer);
         lastServerAnchor = serverAnchor;
-        anchorFromSnapshot(np);
+        anchorFromSnapshot(np, continuous);
       }
     }
     if (playPending && isConfirmed && np.playing) {

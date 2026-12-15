@@ -163,6 +163,7 @@
     }
     if (window.updateQueuePlaying) window.updateQueuePlaying(state().isPlaying);
     if (window.progress) window.progress.update(np);
+    window.syncLyricsBoundary?.(np);
     // Keep the legacy window mirror and the shared app state in lockstep.
     // Queue controls use appState while the SSE renderer historically used
     // window properties; letting those drift makes the reopened queue point
@@ -191,6 +192,7 @@
         // refocus — leaving the header/title stale. Use a timer fallback.
         const flush = () => {
           _rafPending = false;
+          window.warmNextTrack?.(_rafQueuedData, _rafQueuedIndex);
           const qJson = JSON.stringify(_rafQueuedData);
           if (qJson !== window._lastQueueJson) {
             storeQueue(_rafQueuedIndex, qJson);
@@ -233,6 +235,7 @@
             : knownQueue.findIndex(function (item) { return item && item.video_id === npVideoId; });
           if (knownIndex >= 0) {
             storeQueue(knownIndex);
+            window.warmNextTrack?.(knownQueue, knownIndex);
           }
         } catch (_) {}
       }
@@ -316,9 +319,16 @@
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     _pollController = controller;
     try {
+      const sentAt = performance.now();
       const np = await window.api('/alexa/now_playing/?error_events=1&serial=' + encodeURIComponent(serial) + (_queueVersion === null ? '' : '&queue_version=' + encodeURIComponent(_queueVersion)), undefined, controller ? { signal: controller.signal } : undefined);
       if (generation !== _pollGeneration || serial !== deviceEl.value || intent !== state()._playIntentSeq) return;
       _pollFailures = 0;
+      // The server samples position before the response reaches the browser.
+      // Account for the return trip, bounded so a stalled poll can't seek.
+      if (np.playback_output === 'alexa' && np.playing && np.playback_confirmed &&
+          !np.playback_processing && !np.handoff_pending && Number.isFinite(np.position_ms)) {
+        np.position_ms += Math.min(250, Math.max(0, performance.now() - sentAt) / 2);
+      }
       handleNpUpdate(np);
       updatePollingCadence();
       if (window.refreshVolume) window.refreshVolume(false);

@@ -49,8 +49,9 @@
 
   /* clamp() scales the icon down on narrow phones and up on wide screens
      instead of a fixed size that looks oversized on small viewports. */
-  .eq-icon { display: flex; align-items: flex-end; gap: 3px; height: clamp(16px, 5vw, 22px); }
+  .eq-icon { flex: none; overflow: visible; display: flex; align-items: flex-end; gap: 3px; height: clamp(16px, 5vw, 22px); }
   .eq-icon span {
+    flex: none;
     display: block;
     width: clamp(2px, .7vw, 3px);
     background: var(--accent);
@@ -615,12 +616,9 @@ header {
   letter-spacing: .16em;
 }
 
-/* Nudge only the mark and wordmark; keep the rail toggle and all other
-   header controls at their existing coordinates. */
-header > .brand .eq-icon,
-header > .brand h1 {
-  transform: translateX(6px);
-}
+/* Reserve the offset in layout so the wordmark stays inside its hit area. */
+header > .brand .eq-icon { margin-inline-start: 6px; }
+header > .brand h1 { line-height: 1.4; padding-block: 2px; white-space: nowrap; }
 
 /* Icon-only header buttons (labels shown as tooltips). Square like every other
    control; the small-control height keeps the icon optically centred without a

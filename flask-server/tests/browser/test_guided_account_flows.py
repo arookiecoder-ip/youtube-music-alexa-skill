@@ -92,7 +92,9 @@ def test_email_change_then_new_address_confirmation(guided_page):
     confirm.locator('#email_code').fill(case.newest_code('verify'))
     confirm.get_by_role('button',name='Confirm my email').click()
     expect(confirm).not_to_be_visible()
-    page.wait_for_url('**/login/?email_changed=1')
+    # Verification preserves the current session. Check the authenticated
+    # profile response rather than waiting for the retired login redirect.
+    assert page.request.get(origin+'/account', max_redirects=0).status == 200
     assert case.accounts.get_user(user['id'])['email'] == 'new-listener@example.test'
     assert case.accounts.get_user(user['id'])['email_verified']
 
@@ -142,7 +144,7 @@ def test_totp_email_proof_precedes_password_and_setup(guided_page):
     expect(dialog.locator('#reauth-send-begin')).not_to_be_visible()
     expect(dialog.locator('#reauth-resend-begin')).to_contain_text('Resend in')
     expect(dialog.locator('#reauth-resend-begin')).to_be_disabled()
-    expect(dialog.locator('.toast')).to_have_text('OTP sent')
+    expect(dialog.locator('.toast')).to_contain_text('code was written to its outbox')
     assert dialog.bounding_box() == initial
     dialog.locator('#begin_email_code').fill(case.newest_code('reauth'))
     dialog.get_by_role('button',name='Verify and continue').click()
@@ -159,6 +161,12 @@ def test_totp_email_proof_precedes_password_and_setup(guided_page):
 def test_password_eye_icon_toggles_without_visible_button_text(guided_page):
     page, case, user, origin = guided_page
     page.goto(origin+'/signup')
+    page.locator('#email').fill('new-account@example.test')
+    page.wait_for_timeout(3100)  # Fixture signup_min_seconds is three seconds.
+    page.get_by_role('button',name='Continue',exact=True).click()
+    expect(page.locator('#code')).to_be_visible()
+    page.locator('#code').fill(case.newest_code('verify'))
+    page.get_by_role('button',name='Verify email',exact=True).click()
     password=page.locator('#password')
     field=password.locator('..')
     toggle=field.locator('button.password-reveal')

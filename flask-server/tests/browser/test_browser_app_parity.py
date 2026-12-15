@@ -280,6 +280,7 @@ def test_web_lyrics_and_timer_share_a_monotonic_alexa_correction(app_origin):
         }""")
         page.locator('#np-tab-lyrics').click()
         page.evaluate("""() => {
+            window.stopSSE(); // The test supplies its own clock and snapshots.
             window.testPlaybackTime = 10000;
             Object.defineProperty(performance, 'now', {value: () => window.testPlaybackTime});
             const originalWallTime = Date.now();
@@ -310,6 +311,7 @@ def test_desktop_now_playing_fullscreen(app_origin):
         page.goto(origin + '/home')
         page.wait_for_function("typeof window.openNowPlayingOverlay === 'function' && window.progress")
         page.evaluate("""() => {
+            window.stopSSE(); // Keep fixture polling from replacing the simulated next track.
             __appState._currentTrack = {video_id: 'AAAAAAAAAAA', title: 'Night drive'};
             __appState._hasTrack = true;
             __appState._currentVideoId = 'AAAAAAAAAAA';
@@ -374,4 +376,133 @@ def test_desktop_now_playing_fullscreen(app_origin):
         expect(page.get_by_role('button', name='Enter fullscreen')).to_be_visible()
         page.set_viewport_size({'width': 390, 'height': 844})
         expect(page.locator('#np-fullscreen-toggle')).to_be_hidden()
+        browser.close()
+
+
+def test_lyrics_preference_warmup_and_clock_relay(app_origin):
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={'width': 1440, 'height': 900})
+        page.goto(app_origin[0] + '/home')
+        page.wait_for_function("typeof window.warmNextTrack === 'function'")
+        page.evaluate("""() => {
+          window.changeTrack = id => {
+            __appState._currentTrack = {video_id:id, title:'Test'};
+            __appState._hasTrack = true;
+            __appState._currentVideoId = id;
+            dispatchEvent(new CustomEvent('musicbox:track'));
+          };
+          changeTrack('AAAAAAAAAAA');
+          openNowPlayingOverlay();
+        }""")
+        page.locator('#np-tab-lyrics').click()
+        page.evaluate("""() => {
+          window.stopSSE();
+          window.calls = [];
+          window.preloadNowPlayingArtwork = item => { if (item.video_id !== 'AAAAAAAAAAA') calls.push(item.video_id); };
+          const original = window.api;
+          window.api = (path, ...args) => {
+            if (!path.endsWith('/lyrics')) return original(path,...args);
+            calls.push(path);
+            return new Promise(resolve => window.finishLyrics = text => resolve({
+              lines: text ? [{text, start_ms:0}] : []}));
+          };
+          const items = ['AAAAAAAAAAA','BBBBBBBBBBB'].map(video_id => ({video_id}));
+          const snapshot = {video_id:'AAAAAAAAAAA', title:'Test', queue:items, queue_index:0,
+            playing:false,playback_confirmed:true, duration_ms:90000};
+          handleNpUpdate(snapshot,true);
+          handleNpUpdate(snapshot,true);
+        }""")
+        page.wait_for_function('window.calls.includes("/api/track/BBBBBBBBBBB/lyrics")', timeout=5000)
+        assert page.evaluate('calls') == ['BBBBBBBBBBB', '/api/track/BBBBBBBBBBB/lyrics']
+        page.evaluate("changeTrack('BBBBBBBBBBB')")
+        expect(page.locator('#np-lyrics-panel')).to_be_visible()
+        page.evaluate("finishLyrics('Warm')")
+        expect(page.locator('#np-lyrics-lines')).to_have_text('Warm')
+        assert page.evaluate('calls') == ['BBBBBBBBBBB', '/api/track/BBBBBBBBBBB/lyrics']
+        page.evaluate("changeTrack('CCCCCCCCCCC'); finishLyrics('')")
+        expect(page.locator('#np-tab-lyrics')).to_have_attribute('aria-selected','true')
+        expect(page.locator('#np-lyrics-panel')).to_be_visible()
+        expect(page.locator('#np-lyrics-lines')).to_contain_text('Lyrics unavailable')
+        page.evaluate("changeTrack('DDDDDDDDDDD'); finishLyrics('Restored')")
+        expect(page.locator('#np-lyrics-panel')).to_be_visible()
+        page.evaluate("changeTrack('EEEEEEEEEEE'); window.oldReply = finishLyrics; changeTrack('FFFFFFFFFFF')")
+        page.locator('#np-tab-queue').click()
+        page.evaluate("finishLyrics('Latest'); oldReply('Stale')")
+        expect(page.locator('#np-lyrics-panel')).to_be_hidden()
+        expect(page.locator('#np-lyrics-lines')).to_have_text('Latest')
+        positions = page.evaluate("""() => {
+          let now=10000;
+          Object.defineProperty(performance,'now',{value:()=>now});
+          const snap={video_id:'FFFFFFFFFFF',title:'Song',playing:true,playback_confirmed:true,
+            playback_output:'alexa',duration_ms:90000};
+          progress.resetPending(snap.video_id);
+          progress.update({...snap,started_at:1,position_ms:6000});
+          now+=1000;
+          const before=progress.livePosition();
+          progress.update({...snap,started_at:2,position_ms:6400,clock_adjustment_ms:-300,
+            clock_adjustment_duration_ms:1000});
+          const after=progress.livePosition();
+          now+=3000;
+          const settled=progress.livePosition();
+          progress.update({...snap,started_at:3,position_ms:21000});
+          return [before,after,settled,progress.livePosition()];
+        }""")
+        assert positions == [7000,7000,9100,21000]
+        browser.close()
+
+
+@pytest.mark.parametrize('width', [320, 390, 899, 900, 1024, 1440])
+def test_header_equalizer_fits(app_origin, width):
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={'width':width,'height':800})
+        page.goto(app_origin[0] + '/home')
+        assert page.locator('#header-brand-home').evaluate("""brand => {
+          const rect=brand.getBoundingClientRect();
+          return [...brand.querySelectorAll('.eq-icon span, h1')].every(el=>{
+            const r=el.getBoundingClientRect();
+            return r.width>0 && r.left>=rect.left-1 && r.right<=Math.min(innerWidth,rect.right+1)
+              && r.top>=rect.top-1 && r.bottom<=rect.bottom+1;
+          });
+        }""")
+        browser.close()
+
+
+def test_buffered_lyrics_bridge_until_alexa_started(app_origin):
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        page = browser.new_page()
+        page.route('**/api/track/BBBBBBBBBBB/lyrics',lambda r:r.fulfill(json={
+            'lines':[{'text':'Opening','start_ms':0},{'text':'Next verse','start_ms':5000}]}))
+        page.goto(app_origin[0]+'/home')
+        page.wait_for_function("typeof window.syncLyricsBoundary === 'function'")
+        page.evaluate("""() => {
+          stopSSE();
+          const queue=['AAAAAAAAAAA','BBBBBBBBBBB'].map(video_id=>({video_id,title:video_id}));
+          window.report = (i,extra={}) => handleNpUpdate({...queue[i],queue,queue_index:i,
+            playback_output:'alexa',playing:true,playback_confirmed:true,
+            duration_ms:90000,position_ms:i ? 1500 : 89000,started_at:i+1,...extra},true);
+        }""")
+        with page.expect_response('**/api/track/BBBBBBBBBBB/lyrics',timeout=5000):
+            page.evaluate('report(0); openNowPlayingOverlay()')
+        page.locator('#np-tab-lyrics').click()
+        current=page.locator('.np-lyric-line.current')
+        expect(current).to_have_text('Next line')
+        page.evaluate("report(0,{playing:false})")
+        expect(current).to_have_text('Next line')
+        page.evaluate("""() => {
+          window.finished = {playing:false,buffered_next_video:'BBBBBBBBBBB',boundary_elapsed_ms:250};
+          report(0,finished);
+        }""")
+        expect(current).to_have_text('Opening')
+        assert page.evaluate('__appState._currentVideoId')=='AAAAAAAAAAA'
+        page.evaluate('report(0,{playing:false})')
+        expect(current).to_have_text('Next line')
+        page.evaluate('report(0,finished)')
+        expect(current).to_have_text('Opening')
+        page.evaluate('report(1)')
+        expect(current).to_have_text('Opening')
+        assert page.evaluate('__appState._currentVideoId')=='BBBBBBBBBBB'
+        expect(page.locator('#np-tab-lyrics')).to_have_attribute('aria-selected','true')
         browser.close()

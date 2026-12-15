@@ -15,9 +15,14 @@ class JamEchoTests(JamRoomsTests):
     def test_echo_is_selectable_only_in_single_device_mode(self):
         echo=self.register()
         self.assertEqual(self.state()['selected'],[echo['device']])
-        with self.assertRaisesRegex(ValueError,'single-device'):
+        with self.assertRaisesRegex(ValueError,'Choose a different audio output before enabling multi-device audio'):
             self.command('configure',mode='multiple',selected=['host-phone',echo['device']])
         self.assertEqual(self.command('configure',mode='single',selected=[echo['device']])['selected'],[echo['device']])
+        with self.assertRaisesRegex(ValueError,'Choose a different audio output'):
+            self.command('configure',mode='multiple',selected=['host-phone'])
+        self.command('configure',mode='single',selected=['host-phone'])
+        with self.assertRaisesRegex(ValueError,'single-device'):
+            self.command('configure',mode='multiple',selected=['host-phone',echo['device']])
         self.assertEqual(self.command('configure',mode='multiple',selected=['host-phone'])['selected'],['host-phone'])
         root=next(o for o in self.rooms.outputs('room') if o['device']=='host-phone')
         self.assertEqual([d['kind'] for d in json.loads(root['details'])['devices']],['phone'])

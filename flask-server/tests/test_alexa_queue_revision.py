@@ -19,6 +19,35 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def decision(self, **extra):
         return self.client.get('/next_track/', query_string=dict(after='A', token='0|A|attempt', protocol='2', key=server.API_KEY, **extra)).json
 
+    def test_lyrics_boundary_requires_delivery_and_current_queue_intent(self):
+        self.decision()
+        server._now_playing.update(playback_processing=False, title='First', artist='Artist', thumbnail='')
+        def snapshot():
+            return self.client.get('/alexa/now_playing/', query_string={
+                'serial':self.SERIAL, 'key':server.API_KEY}).get_json()
+        self.assertNotIn('buffered_next_video', snapshot())
+        with server.app.test_request_context('/proxy/?video_id=B'), \
+                mock.patch.object(server, '_confirm_stream_delivery'):
+            segment = server.SegmentRelay(b'audio',lambda: True)
+            response = server._serve_youtube_stream('B', confirm=True, segment=segment)
+            self.assertEqual(response.get_data(), b'audio')
+        self.assertNotIn('buffered_next_video', snapshot())
+        server._now_playing['playing'] = False
+        self.assertNotIn('buffered_next_video', snapshot())
+        server._now_playing['playing'] = True
+        with mock.patch.object(server, '_bg_thread'), mock.patch.object(server, '_notify_sse'):
+            finished = self.client.post('/alexa/state_event/', query_string={'key':server.API_KEY},
+                json={'event':'finished','token':'0|A|attempt','video_id':'A'})
+            self.assertEqual(finished.status_code,200)
+        self.assertEqual(snapshot()['buffered_next_video'], 'B')
+        with mock.patch.object(server.time, 'time', return_value=server.time.time()+4):
+            self.assertNotIn('buffered_next_video', snapshot())
+        server._now_playing.update(alexa_intent_at=11)
+        self.assertNotIn('buffered_next_video', snapshot())
+        server._now_playing.update(alexa_intent_at=10)
+        server._now_playing['queue'].reverse()
+        self.assertNotIn('buffered_next_video', snapshot())
+
     def test_receiver_clock_corrects_first_byte_estimate_and_rejects_stale_samples(self):
         token = '0|A|i989680'
         server._now_playing.update(alexa_token=token, started_at=96, position_ms=0,
@@ -179,10 +208,12 @@ class AlexaQueueRevisionTests(NextTrackBase):
         server._now_playing.update(alexa_token='0|'+a+'|attempt',alexa_intent_at=10,playing=True,playback_confirmed=True)
         decision=self.client.get('/next_track/',query_string=dict(after=a,token='0|'+a+'|attempt',protocol='2',key=server.API_KEY)).json
         token='1|'+b+'|q'+decision['decision_id'];old_queue=list(server._now_playing['queue'])
-        with mock.patch.object(server,'_notify_sse'),mock.patch.object(server,'_record_listen'):
+        with mock.patch.object(server,'_notify_sse'),mock.patch.object(server,'_record_listen'), \
+                mock.patch.object(server,'_bg_thread') as jobs:
             first=self.client.post('/alexa/state_event/',query_string={'key':server.API_KEY},json={
                 'event':'started','video_id':b,'token':token,'serial':self.SERIAL,'queue':old_queue,'queue_index':1})
             self.assertEqual(first.status_code,200)
+            jobs.assert_any_call(server._prewarm_queue_audio, args=(old_queue, 1))
             self.assertEqual(server._now_playing['queue_index'],1)
             active=self.client.post('/alexa/queue_remove/',query_string={'key':server.API_KEY},json={'index':1,'video_id':b})
             self.assertEqual(active.status_code,400)
