@@ -989,7 +989,8 @@ class RapidClickScenario(_CleanServerState):
             spawned.append(video_id)
             return f"/tmp/{video_id}.m4a"
 
-        def defer(video_id, wait=False, generation=None, prefetch=False):
+        def defer(video_id, wait=False, generation=None, prefetch=False, validate_next=False):
+            self.assertEqual(validate_next, len(deferred) % 4 == 0)
             # Stands in for threading.Thread(target=ensure_downloaded, ...).
             deferred.append(lambda: fake_ensure(video_id, generation=generation,
                                                 prefetch=prefetch))
