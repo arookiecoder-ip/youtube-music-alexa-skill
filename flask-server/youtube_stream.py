@@ -1,4 +1,4 @@
-"""Persistent YouTube resolver and bounded, disk-free audio relay.
+"""Persistent YouTube resolver and bounded audio relay.
 
 Signed URLs stay on a private child-process pipe. The public endpoints retain
 Flask authorization and never redirect clients to a credential-bearing URL.
@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+from fallback_audio import FallbackAudio, Reader
 from current_audio import CurrentAudio, byte_bounds
 
 
@@ -431,6 +432,7 @@ class YouTubeStream:
         self._owns_resolver = resolver is None and resolver_for is None
         self._active = {}
         self._media_denials = {}
+        self._fallback_audio = FallbackAudio()
         self._active_sequence = 0
         self._lock = threading.RLock()
         atexit.register(self.close)
@@ -471,6 +473,7 @@ class YouTubeStream:
         with self._lock:
             self._retired = True
             resolver = self._resolver if self._owns_resolver else None
+        self._fallback_audio.clear()
         self.current.close()
         atexit.unregister(self.close)
         atexit.unregister(self.current.close)
@@ -557,6 +560,34 @@ class YouTubeStream:
                 raise StreamError('shared_audio_unavailable', 503) from None
             raise
 
+    @staticmethod
+    def _audio_key(shared, video_id):
+        if not shared:
+            return None
+        try:
+            stat = os.stat(shared)
+        except OSError:
+            return None
+        return (shared, stat.st_ino, stat.st_mtime_ns, stat.st_size, video_id)
+
+    def _cached_relay(self, fill, method, byte_range, if_range, release):
+        reader = Reader(fill, None if if_range else byte_range, method == 'HEAD', StreamError)
+        first = reader.read1(16384)
+        relay = Relay(reader, first, release)
+        relay.headers.update({'Cache-Control': 'no-store', 'X-Audio-Delivery': 'youtube-stream',
+                              'X-Audio-Source': 'fallback-cache' if fill.done else 'fallback-stream'})
+        return relay
+
+    def _fill_audio(self, key, shared, video_id, prefix=b'', length=0):
+        def download():
+            if self._audio_key(shared, video_id) != key:
+                raise StreamError('credential_changed')
+            return self._open_shared_audio(shared, video_id, 'GET', None, None, lambda: None)
+        try:
+            return self._fallback_audio.get(key, download, prefix, length)
+        except OSError:
+            return None
+
     def open(self, video_id, method='GET', byte_range=None, if_range=None, audio_track=None):
         if audio_track and not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', audio_track):
             raise StreamError('invalid_audio_track', 400)
@@ -583,15 +614,28 @@ class YouTubeStream:
             account_cookie = self.cookie_file() if shared else None
             shared_resolver = self._shared_resolver(shared)
             if shared_resolver is not None:
+                key = self._audio_key(shared, video_id) if not audio_track else None
                 try:
+                    fill = self._fallback_audio.get(key) if key else None
+                    if fill:
+                        try:
+                            return self._cached_relay(fill, method, byte_range, if_range, release)
+                        except StreamError as error:
+                            if error.status not in (502, 503):
+                                raise
                     return self._open_direct(video_id, cache_video, method, byte_range, if_range,
                                              audio_track, release, shared_resolver.resolve,
-                                             probe_tail=not audio_track)
+                                             probe_tail=not audio_track, allow_prefix=bool(key))
                 except StreamError as error:
                     if error.status not in (502, 503):
                         raise
                     if not audio_track:
                         try:
+                            if key:
+                                fill = self._fill_audio(key, shared, video_id,
+                                    getattr(error, 'prefix', b''), getattr(error, 'length', 0))
+                                if fill:
+                                    return self._cached_relay(fill, method, byte_range, if_range, release)
                             return self._open_shared_audio(shared, video_id, method, byte_range, if_range, release)
                         except StreamError as fallback_error:
                             if fallback_error.status not in (502, 503):
@@ -611,6 +655,15 @@ class YouTubeStream:
             return self._active_resolver()
         return None
 
+    def prepare_next(self, video_id):
+        """Validate the next shared stream and start its fallback if needed."""
+        shared = self._shared_cookie_file() if self._shared_cookie_file else None
+        if not shared:
+            return self.prepare_playback(video_id)
+        relay = self.open(video_id)
+        relay.close()
+        return True
+
     def prepare_playback(self, video_id=None):
         """Warm the same credential and URL cache used by the audio endpoint."""
         shared = self._shared_cookie_file() if self._shared_cookie_file else None
@@ -624,7 +677,7 @@ class YouTubeStream:
         return self.resolve(video_id)
 
     def _open_direct(self, video_id, cache_video, method, byte_range, if_range,
-                     audio_track, release, resolve, *, probe_tail=False):
+                     audio_track, release, resolve, *, probe_tail=False, allow_prefix=False):
         upstream = None
         try:
             try:
@@ -750,6 +803,16 @@ class YouTubeStream:
                 except urllib.error.HTTPError as error:
                     status = error.code
                     error.close()
+                    # Some media URLs serve only the beginning. Preserve a
+                    # complete first segment while the verified download runs.
+                    if (status == 403 and allow_prefix and probe_tail and upstream
+                            and stream_start == 0 and segment_end < stream_end
+                            and total_length <= CurrentAudio.MAX_BYTES):
+                        prefix = upstream.read(segment_end + 1)
+                        if len(prefix) == segment_end + 1:
+                            denied = media_denied()
+                            denied.prefix, denied.length = prefix, total_length
+                            raise denied from None
                     if status in (403, 410, 500, 502, 503, 504) and attempt == 0:
                         if upstream:
                             upstream.close()
