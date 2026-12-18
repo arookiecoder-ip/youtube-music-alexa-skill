@@ -74,11 +74,15 @@ def test_only_warm_echo_uses_hls_and_segments_confirm_audio():
           patch.object(server._playback_output,'snapshot',return_value=output),
           patch.object(server._playback_output,'wait_released'),
           patch.object(server,'_confirm_stream_delivery') as confirm,
-          patch.dict(server._now_playing,{'video_id':VID,'duration_ms':9000})):
+          patch.dict(server._now_playing,{'video_id':VID,'duration_ms':9000,'alexa_intent_at':None})):
         with server.app.test_request_context('/get_stream/'):
             assert asyncio.run(server.Supporting.get_stream(VID))['audio_url'].endswith(url)
             cache.entries[server._audio_job_key(VID)] = Playlist(
                 ('#EXTM3U','#EXTINF:4,','0.ts','#EXT-X-ENDLIST'),{'0.ts':b'sample'},time.monotonic()+90)
+            with patch.dict(server._now_playing, {'alexa_intent_at': 123.5}):
+                # Manual Next, Play and Resume use a single seekable MP4 response.
+                assert asyncio.run(server.Supporting.get_stream(VID))['audio_url'].endswith(url)
+                assert identity.stream_token.call_args.kwargs['control_revision'].startswith('i')
             url += '&hls=audio.m3u8'
             assert asyncio.run(server.Supporting.get_stream(VID))['audio_url'].endswith(url)
         env = {'musicbox.echo_capability':True}

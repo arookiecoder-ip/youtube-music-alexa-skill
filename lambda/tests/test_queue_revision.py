@@ -68,6 +68,37 @@ class QueueRevisionTests(unittest.TestCase):
         self.assertEqual(hi.response_builder.directives, [])
         self.assertFalse(info['next_stream_enqueued'])
 
+    def test_legacy_stream_lookup_has_one_short_retry(self):
+        hi, _ = self.handler()
+        hi.request_envelope.request = _node(request_id='example')
+        with (mock.patch.object(player.Attributes, 'get_api_url', return_value=('https://music.example', None)),
+              mock.patch.object(player, 'skill_identity_headers', return_value={}),
+              mock.patch.object(player, 'urllib3') as transport, mock.patch.object(player, 'http') as client):
+            client.request.return_value = _node(status=200, data=b'{}')
+            player.Api._get_json(hi, 'get_stream', {'video_id':'B'})
+            transport.Timeout.assert_called_once_with(total=1.5)
+            self.assertEqual(transport.Retry.call_args.kwargs['total'], 1)
+            self.assertFalse(client.request.call_args.kwargs['redirect'])
+
+    def test_nearly_finished_uses_bundled_stream_and_validates_before_enqueue(self):
+        for valid in (True, False):
+            hi, info = self.handler()
+            hi.request_envelope.request = _node(object_type='AudioPlayer.PlaybackNearlyFinished',
+                token=info['current_token'])
+            reply = dict(authoritative=True, permitted=True, decision_id='decision',
+                         track=_raw('B'), stream={'audio_url':'https://cached/B'})
+            with mock.patch.object(player.Api, '_get_json', side_effect=[
+                    (reply, None), ({'valid':valid}, None)]) as fetch:
+                self.assertEqual(player.Controller.enqueue_next_stream(hi), valid)
+                self.assertEqual([c.args[1] for c in fetch.call_args_list], ['next_track','next_track'])
+                self.assertEqual(fetch.call_args_list[0].args[2]['include_stream'], '1')
+                self.assertEqual(fetch.call_args_list[1].args[2]['validate'], 'decision')
+            self.assertNotIn('https://cached/B', str(info))
+            if valid:
+                self.assertEqual(hi.response_builder.directives[0].audio_item.stream.url,'https://cached/B')
+            else:
+                self.assertFalse(hi.response_builder.directives)
+
     def test_changed_decision_during_stream_lookup_is_rejected(self):
         hi, info = self.handler()
         with mock.patch.object(player.Api, 'next_track', side_effect=lambda *a: self.decision(hi)), mock.patch.object(player.Api, 'get_stream', return_value=(_node(audio_url='https://cached/C'), None)), mock.patch.object(player.Api, 'validate_next', return_value=False):

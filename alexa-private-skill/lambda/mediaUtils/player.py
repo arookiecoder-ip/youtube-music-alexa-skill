@@ -605,10 +605,10 @@ class Api:
         url = f"{api_url}/{path}/?{query}"
         started = time.monotonic()
         try:
-            control = path in ('armed_play', 'next_track', 'api/alexa/identity')
+            control = path in ('armed_play', 'next_track', 'get_stream', 'api/alexa/identity')
             retries = False if control else None
             timeout = 3.0 if control else 25.0
-            if path == 'next_track':
+            if path in ('next_track', 'get_stream'):
                 # A dropped keep-alive connection can lose the only enqueue callback.
                 retries = urllib3.Retry(total=1, redirect=0, status=0, respect_retry_after_header=False)
                 timeout = 1.5

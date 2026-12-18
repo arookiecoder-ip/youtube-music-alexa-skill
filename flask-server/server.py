@@ -5536,7 +5536,9 @@ class Supporting:
                 cap = _multiuser_layer.alexa_identity.stream_token(user_id, video_id, binding=binding,
                                                                  control_revision=revision)
                 url = f"{base}/proxy/?video_id={video_id}&cap={quote(cap)}"
-                if _echo_hls.get(_audio_job_key(video_id), pin=True):
+                # A manual selection or resume has its own intent. Use one
+                # range-capable response even if a previous enqueue warmed HLS.
+                if revision is None and _echo_hls.get(_audio_job_key(video_id), pin=True):
                     url += '&hls=audio.m3u8'
                 return {'audio_url': url}
             key_param = f"&key={API_KEY}" if API_KEY else ""
@@ -6107,6 +6109,14 @@ def next_track():
                 response['track'] = None
     if clock_corrected:
         _notify_sse()
+    # Avoid a separate stream lookup on the time-critical NearlyFinished
+    # callback. Mint only for the authenticated receiver's permitted successor.
+    if (strict and permitted and response['track'] and not request.args.get('validate')
+            and request.args.get('include_stream') == '1'
+            and request.environ.get('musicbox.alexa_token_authorized')
+            and request.environ.get('musicbox.alexa_binding')):
+        response['stream'] = asyncio.run(Supporting.get_stream(response['track']['video_id']))
+        return jsonify(response), 200, {'Cache-Control': 'private, no-store'}
     return jsonify(response)
 
 
