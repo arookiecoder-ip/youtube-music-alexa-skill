@@ -72,7 +72,7 @@ class PlaySongIntentHandler(AbstractRequestHandler):
         logger.info("In PlaySongIntentHandler")
         slots = handler_input.request_envelope.request.intent.slots
         song_name = slots['songName'].value
-        if not song_name: return handler_input.response_builder.speak('Please say a song name, for example, "Alexa, ask DJ to play Blinding Lights"').response
+        if not song_name: return handler_input.response_builder.speak('Please say a song name, for example, "Alexa, ask Music Box to play Blinding Lights"').response
 
         # The web remote prepends a marker so app-initiated plays run silently
         # (no "Searching..."/"Playing X by Y" speech). Voice commands lack it
@@ -133,7 +133,7 @@ class PlayArtistIntentHandler(AbstractRequestHandler):
         logger.info("In PlayArtistIntentHandler")
         slots = handler_input.request_envelope.request.intent.slots
         query = slots.get('artistName').value
-        if not query: return handler_input.response_builder.speak('For artists, say, "Alexa, ask DJ to play song by The Weekend"').response
+        if not query: return handler_input.response_builder.speak('For artists, say, "Alexa, ask Music Box to play song by The Weekend"').response
         player.send_progressive_response(handler_input, 'Searching artist...')
         return player.Controller.fetch(
             handler_input=handler_input, 
@@ -150,7 +150,7 @@ class PlayAlbumIntentHandler(AbstractRequestHandler):
         logger.info("In PlaySongIntentHandler")
         slots = handler_input.request_envelope.request.intent.slots
         query = slots.get('albumName').value
-        if not query: return handler_input.response_builder.speak('For albums, say, "Alexa, ask DJ to play album Thriller"').response
+        if not query: return handler_input.response_builder.speak('For albums, say, "Alexa, ask Music Box to play album Thriller"').response
         player.send_progressive_response(handler_input, 'Searching album...')
         return player.Controller.fetch(
             handler_input=handler_input, 
@@ -290,8 +290,7 @@ class RewindIntentHandler(RelativeSeekHandlerBase):
         return super().handle(handler_input)
 
 class LikeSongIntentHandler(AbstractRequestHandler):
-    """Add the currently playing track to the web remote's Liked Songs
-    playlist (the server's local 'liked' playlist, shown on the website)."""
+    """Like the playing track for this account."""
     def can_handle(self, handler_input):
         return ask_utils.is_intent_name("LikeSongIntent")(handler_input)
 
@@ -304,9 +303,8 @@ class LikeSongIntentHandler(AbstractRequestHandler):
         if error:
             return handler_input.response_builder.speak(str(error)).response
         title = player.ssml_safe(metadata.title)
-        if response.get('already_liked'):
-            return handler_input.response_builder.speak(f'{title} is already in your liked songs.').response
-        return handler_input.response_builder.speak(f'Added {title} to your liked songs.').response
+        return handler_input.response_builder.speak(f'Saved {title} to your liked songs.').response
+
 
 class PlayGenreIntentHandler(AbstractRequestHandler):
     """Play music of a genre: the server finds a top '<genre> music' playlist
@@ -352,10 +350,8 @@ class ShuffleOnHandler(AbstractRequestHandler):
 
     def handle(self, handler_input: HandlerInput):
         logger.info("In ShuffleOnHandler")
-        playback_setting = player.Attributes.get_playback_setting(handler_input)
-
-        playback_setting["shuffle"] = True
-        player.Attributes.set_play_order(handler_input)
+        if not player.Attributes.change_shuffle(handler_input, True):
+            return handler_input.response_builder.speak('I could not change shuffle. Check the current queue and try again.').response
         return handler_input.response_builder.speak('Shuffle On').response
 
 class ShuffleOffHandler(AbstractRequestHandler):
@@ -365,11 +361,8 @@ class ShuffleOffHandler(AbstractRequestHandler):
 
     def handle(self, handler_input: HandlerInput):
         logger.info("In ShuffleOffHandler")
-        playback_setting = player.Attributes.get_playback_setting(handler_input)
-
-        playback_setting["shuffle"] = False
-        player.Attributes.set_play_order(handler_input)
-
+        if not player.Attributes.change_shuffle(handler_input, False):
+            return handler_input.response_builder.speak('I could not change shuffle. Check the current queue and try again.').response
         return handler_input.response_builder.speak('Shuffle Off').response
 
 class StartOverHandler(AbstractRequestHandler):
@@ -404,12 +397,10 @@ class CreatePlaylistHandler(AbstractRequestHandler):
         logger.info("In CreatePlaylistHandler")
 
         slots = handler_input.request_envelope.request.intent.slots
-        playlist_id_encoded = slots['encodedPlaylistId'].value
-
-        logger.info(f'playlist_id_encoded -> {playlist_id_encoded}')
+        playlist_id_encoded = getattr((slots or {}).get('encodedPlaylistId'), 'value', None)
 
         if not playlist_id_encoded or re.search(r'[^a-zA-Z0-9]', playlist_id_encoded): 
-            return handler_input.response_builder.speak(f'Please provide encoded url in hexadecimal format.').response
+            return handler_input.response_builder.speak(f'Say save playlist followed by the hexadecimal playlist code.').response
 
         playlist_id = player.decode_hex(playlist_id_encoded.lower())
         if not playlist_id:
@@ -432,7 +423,7 @@ class DeletePlaylistHandler(AbstractRequestHandler):
         logger.info("In DeletePlaylistHandler")
 
         slots = handler_input.request_envelope.request.intent.slots
-        playlist_name = slots.get('playlistName').value
+        playlist_name = getattr((slots or {}).get('playlistName'), 'value', None)
 
         if not playlist_name: return handler_input.response_builder.speak('Please provide playlist name.').response
 
@@ -443,7 +434,7 @@ class DeletePlaylistHandler(AbstractRequestHandler):
 
         user_attr = player.Attributes.get_user_attributes(handler_input)
         user_attr.get('saved_playlists', {}).pop(actual_playlist_name, None)
-        return handler_input.response_builder.speak(f'Playlist {player.ssml_safe(actual_playlist_name)} deleted.').response
+        return handler_input.response_builder.speak(f'Removed the shortcut for {player.ssml_safe(actual_playlist_name)}.').response
 
 class StartPlaylistHandler(AbstractRequestHandler):
     def can_handle(self, handler_input: HandlerInput) -> Response:
@@ -454,8 +445,8 @@ class StartPlaylistHandler(AbstractRequestHandler):
 
         # player.send_progressive_response(handler_input, 'Searching...')
         slots = handler_input.request_envelope.request.intent.slots
-        playlist_name = slots['playlistName'].value
-        if not playlist_name: return handler_input.response_builder.speak('To play from saved playlists, say, "Alexa, ask DJ to play Favourites"').response
+        playlist_name = getattr((slots or {}).get('playlistName'), 'value', None)
+        if not playlist_name: return handler_input.response_builder.speak('To play from saved playlists, say, "Alexa, ask Music Box to play Favourites"').response
         
         # fuzzy match on name to get key
         actual_playlist_name = player.Attributes.match_playlist_name(handler_input, playlist_name)
@@ -477,7 +468,7 @@ class FindPlaylistHandler(AbstractRequestHandler):
         if saved_playlists: 
             to_string = ', '.join(list(saved_playlists.keys()))
             return handler_input.response_builder.speak(f'You have {player.ssml_safe(to_string)} in saved playlists.').response
-        return handler_input.response_builder.speak(f'You do not have any playlists saved. To add playlists, say, "Alexa, ask DJ to add Playlist".').response
+        return handler_input.response_builder.speak(f'You do not have any playlists saved. To save a shortcut, say save playlist followed by its hexadecimal code.').response
     
 class SetApiurlHandler(AbstractRequestHandler):
     def can_handle(self, handler_input: HandlerInput) -> Response:
@@ -497,7 +488,9 @@ class HelpIntentHandler(AbstractRequestHandler):
         return ask_utils.is_intent_name("AMAZON.HelpIntent")(handler_input)
 
     def handle(self, handler_input: HandlerInput) -> Response:
-        speak_output = "You can say 'Play Looks like me' or 'Ask DJ to play Looks like me'. You can say 'Play some jazz music' for a genre, 'Like this song' to save the current song, or 'Skip to 2 minutes 30 seconds' to jump within a song. You can add or delete playlists by saying 'Add playlist' or 'Delete playlist'. To access saved playlists, say 'Start playlist Favourites' or 'What are my playlists?' to find saved playlists."
+        speak_output = ("Say play some jazz music, like this song, or skip to two minutes. "
+                        "To save a shortcut, say save playlist followed by its hexadecimal code. "
+                        "Say what are my playlists, start playlist Favourites, or remove playlist Favourites.")
         return (
             handler_input.response_builder
                 .speak(speak_output)

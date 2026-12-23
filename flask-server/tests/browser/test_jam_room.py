@@ -76,6 +76,28 @@ class JamBrowserTests(unittest.TestCase):
         self.assertEqual(self.case.rooms.transact('room')['selected'],[])
         self.assertFalse(self.errors,self.errors)
 
+    def test_replacing_invite_keeps_joined_guest_and_queue(self):
+        self.case.join(self.case.alice, 'alice', 'alice-phone')
+        self.page.goto(self.origin + '/jam-room/')
+        link = self.page.locator('#jam-link')
+        expect(link).to_have_value('https://example.test/j/room')
+        before = self.case.rooms.transact('room')
+        self.page.locator('#jam-refresh-btn').click()
+        self.page.locator('#jam-refresh-dialog button[value=cancel]').click()
+        expect(link).to_have_value('https://example.test/j/room')
+        self.page.locator('#jam-refresh-btn').click()
+        with self.page.expect_response(lambda r: '/alexa/jam/start/' in r.url) as changed:
+            self.page.locator('#jam-refresh-dialog button[value=replace]').click()
+        self.assertEqual(changed.value.status, 200)
+        expect(link).to_have_value(changed.value.json()['url'])
+        self.assertNotEqual(link.input_value(), 'https://example.test/j/room')
+        self.assertEqual(self.case.guest.get('/j/room').status_code, 410)
+        guest = self.case.alice.get('/api/jam/state/', headers={'Test-User': 'alice'}).json
+        self.assertTrue(guest['active'])
+        for field in ('entry_id', 'queue', 'position_ms', 'queue_version', 'seek_revision'):
+            self.assertEqual(guest['playback'][field], before[field])
+        self.assertFalse(self.errors, self.errors)
+
     def test_guest_must_confirm_join_and_cannot_see_host_management(self):
         guest=self.browser.new_context(viewport={'width':375,'height':812})
         page=guest.new_page();errors=[]

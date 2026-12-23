@@ -138,12 +138,39 @@ check('history skeleton splits rows into Today + Yesterday buckets',
 // the "No listening history yet" empty state.
 check('empty cache + still loading renders skeleton instead of empty state',
   /items\.length === 0[\s\S]*?if\s*\(!state\._historyLoaded\)[\s\S]*?renderHistoryPageSkeleton/.test(historyJs));
-// Both successful and failed fetches mark the page as loaded so the empty
-// state appears correctly on a genuine zero-result response.
-check('first successful fetch flips _historyLoaded to true',
-  /state\._historyCache\s*=\s*fresh[\s\S]{0,200}state\._historyLoaded\s*=\s*true/.test(historyJs));
-check('failed fetch also flips _historyLoaded to true (so empty state can appear)',
-  /catch\s*\([\s\S]*?state\._historyLoaded\s*=\s*true/.test(historyJs));
+// Exercise the loader itself so refactoring its local variables is harmless.
+async function checkHistoryLoad() {
+  const state = { _loggedIn: true };
+  const element = { hidden: true, addEventListener() {} };
+  const context = {
+    window: { __appState: state, getRoute: () => '#home' },
+    document: { getElementById: id => id === 'history-page' ? {hidden: true} : element },
+    api: async () => [{video_id: 'first'}, null]
+  };
+  require('vm').runInNewContext(historyJs, context);
+  await context.window.loadHistory();
+  check('successful history replaces the skeleton and skips malformed rows',
+    state._historyLoaded && state._historyCache.length === 1 && !state._historyError);
+  state._historyLoaded = false;
+  context.api = async () => { throw new Error('offline'); };
+  await context.window.loadHistory();
+  check('failed fetch leaves known history visible with an error',
+    state._historyLoaded && state._historyCache.length === 1 && !!state._historyError);
+  context.api = async () => { throw {status: 403}; };
+  await context.window.loadHistory();
+  check('disconnect clears private history', !state._historyCache.length && !!state._historyError);
+  context.api = async () => [];
+  await context.window.loadHistory();
+  check('empty history clears prior errors', !state._historyCache.length && !state._historyError);
+  let finish;
+  context.api = () => new Promise(resolve => { finish = resolve; });
+  const old = context.window.loadHistory();
+  context.api = async () => [{video_id: 'latest'}];
+  await context.window.loadHistory();
+  finish([{video_id: 'old'}]);
+  await old;
+  check('late history cannot replace a newer load', state._historyCache[0].video_id === 'latest');
+}
 
 // --- remote.html: the bare "Loading…" text is gone in favor of the empty
 //     body that JS fills with the skeleton ---
@@ -161,5 +188,7 @@ check('library skeleton still exists (no regression)',
     fs.readFileSync(path.join(root, 'templates', 'static', 'js', 'library.js'), 'utf8')
   ));
 
-console.log(`\nskeleton-loaders: passed=${passed} failed=${failed}`);
-process.exit(failed === 0 ? 0 : 1);
+checkHistoryLoad().then(() => {
+  console.log(`\nskeleton-loaders: passed=${passed} failed=${failed}`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}).catch(error => { console.error(error); process.exitCode = 1; });

@@ -184,7 +184,7 @@
     const likeOption = menu.querySelector('[data-action="toggle-like"]');
     likeOption.classList.toggle('liked', !!liked);
     likeOption.querySelector('svg').outerHTML = liked ? icon.likeFilled : icon.like;
-    likeOption.querySelector('span').textContent = liked ? 'Dislike' : 'Like';
+    likeOption.querySelector('span').textContent = liked ? 'Unlike' : 'Like';
 
     // For station cards, only show Play — hide everything else
     const isStation = track._isStation;

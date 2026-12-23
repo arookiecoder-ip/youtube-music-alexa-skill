@@ -12,6 +12,12 @@ Radio continuation remains available at the live tail. It appends at most 25 rec
 
 Resume retains the current cached stream URL while preparing the next song. Actual Echo activity, rather than the persisted `in_playback_session` flag, determines whether an unarmed voice resume is a no-op. A fresh server resume arm overrides that guard. Control lookups have a three-second total timeout and no implicit GET retries. `[control-timing]` logs separate those lookups from Amazon's command delivery. Live audio pipe reads return available bytes without waiting to fill a 64 KiB block; `[stream-timing]` logs first-byte latency. Cache completion, truncation checks and range delivery remain intact.
 
+## Explicit shuffle changes
+
+The skill sends a `shuffle` event to `/alexa/state_event/` with the active stream token, prior video order, current cursor and a permutation of prior positions. The server checks the Echo output, token, queue and cursor under the playback lock. It applies the permutation to its own entries, including duplicate video IDs, and moves the cursor to the same occurrence. A Jam has independent queue ownership.
+
+The skill keeps the new order only after `shuffle_applied` is true. On rejection or a lost response it restores the previous local order. The next server decision still uses the authoritative queue. Install the matching backend before updating either skill distribution.
+
 ## Limits
 
 A custom skill cannot retract audio already consumed by Echo. `REPLACE_ENQUEUED` has no atomic previous-token check, so an edit at the exact boundary can briefly start the old song before correction. The correction depends on delivery of the started callback. Decisions are bounded to the latest 32 records in this server process; a backend restart loses their history and retains legacy callback handling. Multiple backend workers require shared ownership/decision storage; the existing architecture uses process-local playback state.
@@ -22,4 +28,4 @@ Cached audio avoids extraction/download latency. It does not eliminate Amazon's 
 
 Focused regression tests cover queue revisions, duplicates, metadata-only updates, pause and output changes, delayed/reordered callbacks, bounded correction, natural finish ordering, recommendation races, live-pipe first-byte delivery, cached resume and actual ASK directive serialization. GitHub Actions runs the relevant server and skill suites on pull requests and master updates.
 
-The broad local suite has two pre-existing test-fixture problems: `test_pwa_manifest.py` provides an incomplete browser-session import stub, and seven cases in `test_youtube_browser_session.py` resolve `browser-auth/service.py` relative to the wrong directory. These are separate from the playback changes; they are not reported as passing. Physical Echo timing and the near-end delivery race still require device validation after deployment.
+The isolated server runner includes the manifest and browser-session fixtures. Skill packaging tests also unpack the private ZIP and run its controllers. Physical Echo timing and the near-end delivery race still require device validation after deployment.

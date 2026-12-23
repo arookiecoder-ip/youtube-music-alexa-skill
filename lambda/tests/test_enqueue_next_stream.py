@@ -231,6 +231,26 @@ class EnqueueNextStreamTests(unittest.TestCase):
             return None
         return directives[0].audio_item.stream
 
+    def test_shuffle_off_preserves_occurrence_and_live_token(self):
+        hi = self._hi([_raw('A'), _raw('B'), _raw('A'), _raw('C')], index=1,
+                      play_order=[0, 2, 3, 1], current_token='1|A')
+        player.Attributes.get_playback_setting(hi)['shuffle'] = True
+        with mock.patch.object(player, '_notify_server', return_value={'shuffle_applied': True}) as post:
+            self.assertTrue(player.Attributes.change_shuffle(hi, False))
+        self.assertEqual(post.call_args.kwargs['permutation'], [0, 3, 1, 2])
+        self.assertEqual(player.Attributes.get_playback_info(hi)['index'], 2)
+        self.assertEqual(player.Attributes.get_metadata_by_play_order(hi).video_id, 'A')
+        hi.request_envelope.request = _node(token='1|A')
+        self.assertEqual(player.Attributes.get_calculated_index(hi), 2)
+
+    def test_shuffle_failure_rolls_back_order_and_setting(self):
+        hi = self._hi([_raw('A'), _raw('B'), _raw('C')], index=1, play_order=[0, 1, 2], current_token='1|B')
+        with mock.patch.object(player, '_notify_server', return_value=None), \
+                mock.patch.object(player.Attributes, 'shuffle_order', return_value=[2, 1, 0]):
+            self.assertFalse(player.Attributes.change_shuffle(hi, True))
+        self.assertEqual(player.Attributes.get_play_order(hi), [0, 1, 2])
+        self.assertFalse(player.Attributes.get_playback_setting(hi)['shuffle'])
+
     def test_already_enqueued_returns_false(self):
         hi = self._hi([_raw('A'), _raw('B')], index=0, play_order=[0, 1],
                       enqueued=True)

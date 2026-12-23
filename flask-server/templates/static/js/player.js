@@ -608,12 +608,12 @@ function refreshNpLikeButton() {
     const btn = document.getElementById(id);
     if (!btn) continue;
     btn.classList.toggle('liked', isLiked);
-    btn.title = isLiked ? 'Dislike' : 'Like';
+    btn.title = isLiked ? 'Unlike' : 'Like';
     // Most of these hearts are icon-only, so the state has to be in the
     // accessible name and not only in the tooltip.
-    btn.setAttribute('aria-label', isLiked ? 'Dislike' : 'Like');
+    btn.setAttribute('aria-label', isLiked ? 'Unlike' : 'Like');
     if (id === 'np-menu-like') {
-      btn.innerHTML = svg + `<span>${isLiked ? 'Dislike' : 'Like'}</span>`;
+      btn.innerHTML = svg + `<span>${isLiked ? 'Unlike' : 'Like'}</span>`;
     } else {
       // Mobile action box carries a label under its icon (Like/Shuffle/etc.) —
       // swap only the heart so the label isn't wiped by the rewrite.
@@ -622,7 +622,7 @@ function refreshNpLikeButton() {
         const oldSvg = btn.querySelector('svg');
         if (oldSvg) oldSvg.remove();
         btn.insertAdjacentHTML('afterbegin', svg);
-        label.textContent = isLiked ? 'Dislike' : 'Like';
+        label.textContent = isLiked ? 'Unlike' : 'Like';
       } else {
         btn.innerHTML = svg;
       }

@@ -10,16 +10,19 @@ import random
 import secrets
 import time
 
+from server_storage import SchemaReady
+
 
 class JamConflict(ValueError):
     pass
 
 
 class JamRooms:
-    def __init__(self, database, clock=time.time):
+    def __init__(self, database, clock=time.time, *, schema_key=lambda: None):
         self.database, self.clock = database, clock
+        self.ensure = SchemaReady(self._initialize, schema_key)
 
-    def ensure(self):
+    def _initialize(self):
         with self.database() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS jam_rooms(token TEXT PRIMARY KEY, state TEXT NOT NULL)')

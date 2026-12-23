@@ -26,7 +26,7 @@
     var more = '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
     var duration = window.formatTrackDuration ? window.formatTrackDuration(track) : '';
     return (duration ? '<span class="track-duration playlist-track-duration">' + esc(duration) + '</span>' : '') +
-      '<button class="result-like-btn' + (liked ? ' liked' : '') + '" type="button" title="' + (liked ? 'Dislike' : 'Like') + '" data-vid="' + esc(videoId) + '">' + like + '</button>' +
+      '<button class="result-like-btn' + (liked ? ' liked' : '') + '" type="button" title="' + (liked ? 'Unlike' : 'Like') + '" data-vid="' + esc(videoId) + '">' + like + '</button>' +
       '<button class="result-more-btn" type="button" title="More options">' + more + '</button>';
   }
 

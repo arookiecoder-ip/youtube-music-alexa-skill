@@ -53,11 +53,12 @@ if "youtube_browser_session" not in sys.modules:
     sys.modules["youtube_browser_session"] = ybs
 
 import server  # noqa: E402
+import pwa_routes  # noqa: E402
 
 
 class PwaManifest(unittest.TestCase):
     def test_manifest_allows_physical_tablet_orientation(self):
-        self.assertEqual(server._MANIFEST["orientation"], "any")
+        self.assertEqual(pwa_routes._MANIFEST["orientation"], "any")
 
     def test_manifest_route_returns_the_same_orientation_and_is_not_cached(self):
         response = server.app.test_client().get("/manifest.webmanifest")

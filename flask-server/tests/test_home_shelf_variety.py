@@ -18,3 +18,9 @@ class HomeShelfVarietyTests(unittest.TestCase):
         result = assemble_home_feed({'ytm_home':native})
         self.assertEqual(len(result['shelves']),2)
         self.assertNotEqual(result['shelves'][0]['id'],result['shelves'][1]['id'])
+
+    def test_deduplicates_before_limiting_shelf_size(self):
+        items = [track(i) for i in range(60) for _ in range(2)]
+        result = assemble_home_feed({'ytm_home': [{'title': 'All', 'contents': items}]})
+        self.assertEqual([row['title'] for row in result['shelves'][0]['items']],
+                         ['Song ' + str(i) for i in range(24)])

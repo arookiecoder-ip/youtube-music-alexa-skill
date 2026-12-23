@@ -1246,6 +1246,7 @@ if (nextBtn) {
   let items = [];        // current suggestion strings
   let activeIdx = -1;    // highlighted item (-1 = none)
   let debounceTimer = null;
+  let suggestionRequest = null;
   let seq = 0;           // request sequencer, drops stale responses
   let showingHistory = false; // list currently shows recent searches, not live suggestions
   let lastQuery = '';    // the query string that generated the current `items`
@@ -1261,26 +1262,25 @@ if (nextBtn) {
 
   /* Recent searches, newest first. Shown (max 7) when the empty search bar is
      focused; every submitted text search is recorded. */
-  const HISTORY_KEY = 'searchHistory';
   const HISTORY_MAX_SHOWN = 7;
   const HISTORY_MAX_STORED = 25;
 
   function getHistory() {
-    if (window.JAM_GUEST) return [];
+    if (window.JAM_GUEST || !window.SEARCH_HISTORY_KEY) return [];
     try {
-      const a = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+      const a = JSON.parse(localStorage.getItem(window.SEARCH_HISTORY_KEY) || '[]');
       return Array.isArray(a) ? a.filter(h => typeof h === 'string') : [];
     } catch (_) { return []; }
   }
 
   function recordSearch(q) {
-    if (window.JAM_GUEST) return;
+    if (window.JAM_GUEST || !window.SEARCH_HISTORY_KEY) return;
     q = (q || '').trim();
     if (!q || isYoutubeLinkLike(q)) return;
     // De-dupe case-insensitively so re-searching moves the entry to the top.
     const hist = getHistory().filter(h => h.toLowerCase() !== q.toLowerCase());
     hist.unshift(q);
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(hist.slice(0, HISTORY_MAX_STORED))); } catch (_) {}
+    try { localStorage.setItem(window.SEARCH_HISTORY_KEY, JSON.stringify(hist.slice(0, HISTORY_MAX_STORED))); } catch (_) {}
   }
   // The GO button handler lives outside this closure; let it record searches.
   window._recordSearchHistory = recordSearch;
@@ -1290,6 +1290,7 @@ if (nextBtn) {
     // late suggestion response can't reopen the list after we've closed it
     // (e.g. right after Enter submits the query).
     clearTimeout(debounceTimer);
+    suggestionRequest?.abort();
     seq++;
     listEl.hidden = true;
     input.setAttribute('aria-expanded', 'false');
@@ -1309,9 +1310,9 @@ if (nextBtn) {
     '<path d="M7 17 17 7"/><path d="M9 7h8v8"/></svg>';
 
   function removeHistoryEntry(text) {
-    if (window.JAM_GUEST) return;
+    if (window.JAM_GUEST || !window.SEARCH_HISTORY_KEY) return;
     const updated = getHistory().filter(h => h.toLowerCase() !== text.toLowerCase());
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(updated)); } catch (_) {}
+    try { localStorage.setItem(window.SEARCH_HISTORY_KEY, JSON.stringify(updated)); } catch (_) {}
     items = updated.slice(0, HISTORY_MAX_SHOWN);
     if (!items.length) { closeList(); input.focus(); return; }
     activeIdx = -1;
@@ -1397,6 +1398,7 @@ if (nextBtn) {
     if (!hist.length) { closeList(); return; }
     // Invalidate any in-flight suggestion fetch so it can't overwrite history.
     clearTimeout(debounceTimer);
+    suggestionRequest?.abort();
     seq++;
     items = hist;
     activeIdx = -1;
@@ -1438,9 +1440,12 @@ if (nextBtn) {
 
   async function fetchSuggestions(q) {
     const mySeq = ++seq;
+    suggestionRequest?.abort();
+    suggestionRequest = new AbortController();
     try {
-      const data = await window.api('/alexa/suggest/?q=' + encodeURIComponent(q));
-      if (mySeq !== seq) return;            // a newer keystroke won
+      const data = await window.api('/alexa/suggest/?q=' + encodeURIComponent(q), undefined,
+        { signal: suggestionRequest.signal });
+      if (mySeq !== seq || input.value.trim() !== q) return;
       items = (data.suggestions || []).slice(0, 8);
       activeIdx = -1;
       showingHistory = false;
@@ -1456,7 +1461,7 @@ if (nextBtn) {
   input.addEventListener('input', () => {
     const q = input.value.trim();
     syncClearBtn();
-    clearTimeout(debounceTimer);
+    closeList(); // Invalidate the previous request before the debounce starts.
     // Empty box: fall back to recent searches; links get no suggestions.
     // Only when the box is actually focused — synthetic input events (e.g.
     // clearUiAfterPlaybackReset emptying the box after "Clear") must not

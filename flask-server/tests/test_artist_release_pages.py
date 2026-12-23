@@ -1,4 +1,3 @@
-import ast
 import asyncio
 import copy
 from pathlib import Path
@@ -6,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import Mock, AsyncMock
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from artist_releases import get_artist_releases, normalize_release_response
@@ -92,21 +91,12 @@ class ReleaseRendererTests(unittest.TestCase):
 
 class ReleaseEndpointTests(unittest.TestCase):
     def setUp(self):
-        # Exercise the actual route body without starting unrelated Alexa services.
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        tree = ast.parse(source.read_text())
-        route = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == 'api_artist_releases')
-        route.decorator_list = []
+        from artist_routes import register_releases
         self.artist = AsyncMock()
         self.client = Mock()
-        self.namespace = {'asyncio': asyncio, 'jsonify': jsonify, 'request': request,
-            '_detail_id_has_known_shape': lambda *a: True, '_jam_guest': lambda: False,
-            '_get_ytmusic_home': lambda: self.client,
-            '_catalog_client': lambda: self.client,
-            '_signed_in_catalog_client': lambda: self.client,
-            'api_get_artist': self.artist, 'logger': Mock()}
-        exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), 'exec'), self.namespace)
         self.app = Flask(__name__)
+        register_releases(self.app, self.artist, lambda: self.client)
+        self.namespace = self.app.view_functions
 
     def test_uses_resilient_artist_page_and_slices_bounded_page(self):
         with self.app.test_request_context('/?kind=albums&offset=1&limit=1'):

@@ -176,11 +176,14 @@ console.log('--- play-intent primitives ---');
   const { sandbox } = makeContext();
   const s = sandbox.__appState;
 
+  let clock = 1000;
+  sandbox.Date = { now: () => clock };
   const a = sandbox.beginPlayIntent('AAAAAAAAAAA');
   const b = sandbox.beginPlayIntent('BBBBBBBBBBB');
+  clock += 10;
   const c = sandbox.beginPlayIntent('CCCCCCCCCCC');
 
-  check('sequence increments per click', [a, b, c], [a, a + 1, a + 2]);
+  checkTrue('each click strictly increases the sequence across clock ticks', a < b && b < c);
   checkTrue('newest click is current', sandbox.isCurrentPlayIntent(c));
   checkTrue('older click A is superseded', !sandbox.isCurrentPlayIntent(a));
   checkTrue('older click B is superseded', !sandbox.isCurrentPlayIntent(b));
@@ -195,14 +198,8 @@ console.log('--- play-intent primitives ---');
   checkTrue('an empty video_id is never outranked',
             !sandbox.playIntentSupersedes(null));
 
-  // Expiry is the safety valve. Both the intent and the abandoned-track
-  // records age off the same clock, so simulate real elapsed time by rewinding
-  // each of them (production has no separate knob).
-  const rewind = s.PLAY_INTENT_GRACE_MS + 100;
-  s._playIntentAt = Date.now() - rewind;
-  for (const [videoId, at] of sandbox.__abandonedPlayIntents) {
-    sandbox.__abandonedPlayIntents.set(videoId, at - rewind);
-  }
+  // Age the current intent and abandoned tracks on the same simulated clock.
+  clock += s.PLAY_INTENT_GRACE_MS + 100;
   checkTrue('intent expires so server state can take over again',
             !sandbox.playIntentSupersedes('AAAAAAAAAAA'),
             'a failed play must not freeze the UI forever');

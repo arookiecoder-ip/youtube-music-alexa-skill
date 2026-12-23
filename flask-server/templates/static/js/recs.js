@@ -22,15 +22,14 @@ function showRecsSkeleton(show) {
   document.getElementById('recs-list').hidden = show;
 }
 
-async function loadRecommendations() {
+async function loadRecommendations(attempt = 0) {
   if (!state._loggedIn || state._recsLoaded || state._recsLoading) return;
   state._recsLoading = true;
   const section = document.getElementById('recs-section');
   section.hidden = !(!state._hasTrack && !state._resultsOpen);
   showRecsSkeleton(true);
   try {
-    // refresh=1 so each visit rebuilds from current history (a fresh mix) and
-    // never serves a stale cached list from an earlier fallback.
+    // Request a fresh account mix. The server coalesces requests for one minute.
     const items = await api('/recommendations/?refresh=1');
     state._recsLoaded = true;
     state._recsItems = Array.isArray(items) ? items : [];
@@ -38,6 +37,10 @@ async function loadRecommendations() {
     // loaded, then swaps to the real grid — so no empty flash in between.
     renderRecommendations(state._recsItems);
   } catch (e) {
+    if (e.status === 503 && attempt < 3) {
+      setTimeout(() => loadRecommendations(attempt + 1), 2000);
+      return;
+    }
     console.error('Failed to load recommendations', e);
     section.hidden = true;
     showRecsSkeleton(false);
@@ -121,7 +124,7 @@ function renderRecommendations(items) {
         : (item.channelId || ''), item.video_id || item.videoId || '')}</div>
       <div class="recs-tile-actions">
         ${duration ? `<span class="track-duration">${escHtml(duration)}</span>` : ''}
-        <button class="result-like-btn recs-like-btn${isLikedTile ? ' liked' : ''}" type="button" title="${isLikedTile ? 'Dislike' : 'Like'}">${heartSvgTile}</button>
+        <button class="result-like-btn recs-like-btn${isLikedTile ? ' liked' : ''}" type="button" title="${isLikedTile ? 'Unlike' : 'Like'}">${heartSvgTile}</button>
       </div>
     `;
     // Artist name clicks: navigate on desktop (stopping the tile's play

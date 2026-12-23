@@ -24,6 +24,7 @@ class JamRouteTests(unittest.TestCase):
     def setUp(self):
         room_tests.JamRoomsTests.setUp(self)
         with self.database() as db:
+            db.execute('ALTER TABLE jam_tokens ADD COLUMN invite TEXT')
             db.execute('UPDATE jam_tokens SET created_at=?',(time.time(),));db.commit()
         root=Path(__file__).resolve().parents[1]
         app=Flask(__name__,template_folder=str(root/'templates'),static_folder=str(root/'templates'/'static'))
@@ -41,7 +42,7 @@ class JamRouteTests(unittest.TestCase):
             _logged_in=lambda:bool(request.headers.get('Test-User')),
             _valid_key_supplied=lambda:request.headers.get('X-Api-Key')=='secret',
             _no_store=lambda response:response,_JAM_ENDED_HTML='<h1>Jam ended</h1>',
-            _jam_url=lambda token:'https://example.test/j/'+token,
+            PUBLIC_BASE_URL='https://example.test',_jam_device_serial=lambda claim:'mobile:host-phone',
             _multiuser_layer=layer,_PLAYER_IDENTITY=identity,
             _player_identity_for_user_id=lambda user,role=None:'user:'+str(user),
             _ensure_db=lambda:None,_is_spa_document_path=lambda _:False,
@@ -56,10 +57,10 @@ class JamRouteTests(unittest.TestCase):
         self.ns['_rate_limiter'].check.return_value=(True,0)
         self.ns['_valid_video_id']=lambda video:isinstance(video,str) and len(video)==11
         self.ns['_serve_youtube_stream']=lambda video:Response(b'fixture audio',mimetype='audio/wav')
-        names={'_jam_membership','_jam_identity_id','_jam_token_valid','_jam_purge_token','_jam_active_token',
-            '_jam_guest','_jam_prune_records','_jam_request_allowed','_bind_player_identity','require_api_key',
-            'jam_join','_jam_access_token','jam_state','jam_presence','jam_control','jam_remove_member',
-            'jam_guest_leave','jam_stop','_restore_jam_playback','_jam_close_all','android_asset_links','jam_room_page','jam_audio','_rate_limit_group','_check_rate_limit','_jam_detach_account_output'}
+        names={'_jam_open','_jam_url','_clear_stale_jam_cookie','_jam_membership','_jam_identity_id',
+               '_jam_token_valid','_jam_purge_token','_jam_active_token','_jam_guest','_jam_prune_records',
+               '_jam_request_allowed','_bind_player_identity','require_api_key','_jam_access_token',
+               '_jam_close_all','_rate_limit_group','_check_rate_limit','_jam_detach_account_output'}
         tree=ast.parse((root/'server.py').read_text())
         nodes=[]
         for node in tree.body:
@@ -70,11 +71,46 @@ class JamRouteTests(unittest.TestCase):
         app.before_request(self.ns['_bind_player_identity'])
         app.before_request(self.ns['require_api_key'])
         app.before_request(self.ns['_check_rate_limit'])
-        routes=[('/alexa/jam/stop/','jam_stop',['POST']),('/j/<token>','jam_join',['GET','POST']),('/api/jam/state/','jam_state',['GET']),
-            ('/api/jam/presence/','jam_presence',['POST']),('/api/jam/control/','jam_control',['POST']),
-            ('/alexa/jam/remove/','jam_remove_member',['POST']),('/api/jam/leave/','jam_guest_leave',['POST']),
-            ('/api/jam/audio/<video_id>','jam_audio',['GET','HEAD']),('/.well-known/assetlinks.json','android_asset_links',['GET']),('/jam-room/','jam_room_page',['GET'])]
-        for path,name,methods in routes:app.add_url_rule(path,name,self.ns[name],methods=methods)
+        from jam_routes import register_jam_routes
+        register_jam_routes(
+            app,
+            jam_members=self.ns['_jam_members'],
+            rooms=self.ns['_jam_rooms'],
+            cache=self.ns['_jam_cache'],
+            membership=self.ns['_jam_membership'],
+            identity_id=self.ns['_jam_identity_id'],
+            access_token=self.ns['_jam_access_token'],
+            token_valid=self.ns['_jam_token_valid'],
+            active_token=self.ns['_jam_active_token'],
+            url=self.ns['_jam_url'],
+            open_room=lambda *a, **kw: self.ns['_jam_open'](*a, **kw),
+            close_all=self.ns['_jam_close_all'],
+            prune_records=self.ns['_jam_prune_records'],
+            purge_token=self.ns['_jam_purge_token'],
+            clear_stale_jam_cookie=self.ns['_clear_stale_jam_cookie'],
+            logged_in=self.ns['_logged_in'],
+            valid_key_supplied=self.ns['_valid_key_supplied'],
+            mu_web_identity=self.ns['_mu_web_identity'],
+            player_identity_for_user_id=self.ns['_player_identity_for_user_id'],
+            player_identity=self.ns['_PLAYER_IDENTITY'],
+            no_store=self.ns['_no_store'],
+            valid_video_id=self.ns['_valid_video_id'],
+            error_response=self.ns.get('error_response', Mock()),
+            device_serial=self.ns['_jam_device_serial'],
+            drive=self.ns['_jam_drive'],
+            prepare=self.ns['_jam_prepare'],
+            safe_now_playing=self.ns.get('_jam_safe_now_playing', Mock()),
+            np_lock=self.ns['_np_lock'],
+            np_snapshot=lambda *a, **kw: self.ns['_np_snapshot'](*a, **kw),
+            jam_now_playing=self.ns['_now_playing'],
+            mobile_devices=self.ns.get('_mobile_devices', Mock()),
+            playback_output=self.ns['_playback_output'],
+            reset_progress=self.ns.get('_reset_progress', Mock()),
+            bump_playback_generation=self.ns.get('_bump_playback_generation', Mock()),
+            notify_sse=self.ns['_notify_sse'],
+            serve_youtube_stream=lambda *a, **kw: self.ns['_serve_youtube_stream'](*a, **kw),
+            build_jam_india_home=self.ns.get('_build_jam_india_home', Mock()),
+        )
         app.add_url_rule('/alexa/like/','like',lambda:jsonify(identity=identity.get()),methods=['POST'])
         app.add_url_rule('/api/library/playlists/mine/tracks','playlist',lambda:jsonify(identity=identity.get()),methods=['POST'])
         app.add_url_rule('/alexa/now_playing/','legacy',lambda:jsonify(identity=identity.get()))
@@ -84,6 +120,44 @@ class JamRouteTests(unittest.TestCase):
 
     def join(self,client,user=None,device='phone'):
         return client.post('/j/room',json={'device_id':device},headers={'Test-User':user} if user else {})
+
+    def test_concurrent_start_never_displaces_an_active_room(self):
+        before = self.rooms.transact('room')
+        with self.assertRaises(JamConflict):
+            self.ns['_jam_open']('host')
+        self.assertEqual(before['queue'], self.rooms.transact('room')['queue'])
+        self.assertEqual(self.members.invite('room'), 'room')
+
+    def test_rotating_link_keeps_room_and_rejects_old_and_concurrent_invites(self):
+        self.assertEqual(self.join(self.guest).status_code, 200)
+        before = self.rooms.transact('room')
+        def rotate(user):
+            return self.host.post('/alexa/jam/start/', json={'replace_invite':'room'}, headers={'Test-User':user})
+        self.assertEqual(rotate('other').status_code, 409)
+        response = rotate('host')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(rotate('host').status_code, 409)
+        self.assertEqual(self.join(self.alice, 'alice').status_code, 410)
+        with self.assertRaises(PermissionError):
+            self.members.join('room', 'late', 'Late', invite='room')
+        self.assertEqual(self.guest.get('/api/jam/state/').status_code, 200)
+        self.assertEqual(self.alice.post(response.json['url'], json={'display_name':'Rae'}).status_code, 200)
+        self.assertIn('Rae', [m['name'] for m in self.members.list('room')])
+        after = self.rooms.transact('room')
+        for field in ('queue', 'entry_id', 'selected', 'queue_version', 'transport_revision'):
+            self.assertEqual(before[field], after[field])
+
+    def test_start_filters_invalid_rows_without_losing_second_occurrence(self):
+        self.ns['_jam_open'] = lambda user: 'room'
+        a,b,c = self.songs()
+        self.ns['_np_snapshot'] = lambda serial: dict(queue=[a, {}, b, a, c], queue_index=3,
+                                                    video_id=a['video_id'], playing=False)
+        response = self.host.post('/alexa/jam/start/', json={}, headers={'Test-User':'host'})
+        self.assertEqual(response.status_code, 200)
+        state = self.rooms.transact('room')
+        self.assertEqual(state['queue_index'], 2)
+        self.assertEqual(state['queue'][3]['video_id'], c['video_id'])
+        self.assertFalse(state['playing'])
 
     def test_explicit_phone_join_selects_guest_without_changing_host_playback(self):
         before = self.rooms.transact('room')

@@ -7,7 +7,7 @@ queue attribution or voting/abuse-management screens.
 
 ## Joining and host management
 
-The device picker contains Start Jam / Invite / Leave Jam and host management.
+On the web, choose **Jam** in the sidebar and then **Start a Jam**. On Android, open the device picker for Jam controls.
 Account settings no longer contains Jam. HTTPS `/j/<invite>` and `/jam/<invite>`
 open a consent dialog in an updated APK through verified Android App Links.
 `/.well-known/assetlinks.json` associates the protected Actions signing certificate
@@ -25,7 +25,9 @@ this phone, one of its account's other phones, or its linked Echo. Its reported
 name follows changes in the existing device picker. A browser registers its own
 audio element. Joining grants no access to unrelated, unselected account devices.
 Volume remains local to the target; transport and queue operations are shared.
-New participants are controllers until the host selects their output.
+Choosing **Join Jam** in the browser requests immediate playback on that device. A connected phone can request the same behavior. If an Echo is selected, joining leaves the Echo in control. A participant joining without a listening request remains a controller until selected. Browser guests can choose an optional display name of up to 40 characters. Signed-in participants use their account name.
+
+Hosts can replace the invite link without recreating the room. The queue, selected outputs, playback clock, membership and original expiry survive. Share the new link or QR code with anyone who needs to rejoin.
 
 The host can remove a participant, revoking all that account's memberships in the
 room. The host cannot remove people from another room or use their provider
@@ -38,6 +40,7 @@ sign-in. No device fingerprinting is used.
 
 - `GET /api/jam/state/`: membership role, host-only member management handles,
   online/error states of outputs, selected-output flag and canonical playback.
+- `POST /alexa/jam/start/` with `replace_invite` set to the current invite code rotates the invitation. A stale or missing room returns 409.
 - `POST /j/<invite>`: explicit join, with the device ID being connected.
 - `POST /api/jam/presence/`: updates that membership's own output only.
 - `POST /api/jam/control/`: queue/transport commands. Configure is host-only.

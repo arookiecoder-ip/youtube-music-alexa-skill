@@ -175,7 +175,10 @@ class SessionCookieConfig(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('home_feed_real', home_feed_path)
         real_home_feed = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(real_home_feed)
-        self.server.home_feed = real_home_feed
+        import jam_discovery
+        patch_feed = mock.patch.object(jam_discovery, 'home_feed', real_home_feed)
+        patch_feed.start()
+        self.addCleanup(patch_feed.stop)
 
         class FakeYT:
             def __init__(self, charts_raise):

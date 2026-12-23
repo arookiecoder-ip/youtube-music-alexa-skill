@@ -21,7 +21,7 @@ from player_state import (IDENTITY as _PLAYER_IDENTITY, PlayerStateRegistry as _
                           PlayerStateView as _PlayerStateView, PlayerStateProxy as _PlayerStateProxy,
                           IdentityLock as _IdentityLock, spawn as _spawn_for_identity,
                           IdentityIterator as _IdentityIterator)
-import asyncio, base64, collections, difflib, glob, hashlib, hmac, itertools, json, math, os, random, secrets, shutil, sys, threading, time, re, subprocess, logging, copy, uuid, tempfile, shlex
+import asyncio, base64, collections, difflib, glob, hashlib, hmac, json, math, os, random, secrets, shutil, sys, threading, time, re, subprocess, logging, copy, uuid, tempfile, shlex
 from datetime import timedelta, datetime
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
@@ -677,84 +677,32 @@ def _consume_armed_play(serial=None):
     return (entry['video_id'], entry['offset_ms'], entry['armed_at'],
             entry.get('kind') or 'play')
 
-# ---- Recently-listened history (web remote) ----
-# Persisted to a JSON file so it survives restarts; single-user tool, so a
-# flat file with a process-wide lock is enough. Entries are recorded when the
-# skill's 'started' webhook confirms real playback (not when a play is merely
-# requested), newest first, deduped by video_id.
 # ---- Database (SQLite) ----
 import sqlite3
+import server_storage
 
 DB_FILE = os.environ.get("DB_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.db"))
-HISTORY_MAX = 100
+_db_initialized = False
+_db_init_lock = threading.Lock()
 
-_history_lock = threading.Lock() # Dummy lock to avoid breaking other routes
-_playlists_lock = threading.Lock() # Dummy lock to avoid breaking other routes
-_artist_subscriptions_lock = threading.Lock()
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    return server_storage.connect(DB_FILE)
+
 
 def init_db():
-    with get_db() as conn:
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS web_sessions (
-                sid TEXT PRIMARY KEY,
-                created_at REAL
-            )
-        ''')
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS kv (
-                k TEXT PRIMARY KEY,
-                v TEXT
-            )
-        ''')
-        # Artist subscriptions are authoritative in YouTube Music. Remove
-        # records written by older releases so stale local follows can never
-        # appear in the library after an upgrade.
-        migration = conn.execute(
-            "SELECT v FROM kv WHERE k = 'artist_subscription_migration_v2'"
-        ).fetchone()
-        if migration is None:
-            conn.execute("DELETE FROM kv WHERE k IN ('subscribed_artists', 'unsubscribed_artists')")
-            conn.execute(
-                "INSERT INTO kv (k, v) VALUES ('artist_subscription_migration_v2', '1')"
-            )
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS jam_tokens (
-                token TEXT PRIMARY KEY,
-                created_at REAL,
-                user_id TEXT
-            )
-        ''')
-        try:
-            conn.execute('ALTER TABLE jam_tokens ADD COLUMN user_id TEXT')
-        except sqlite3.OperationalError:
-            pass  # column already present (fresh DB or migrated)
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS playlist_tracks (
-                uuid TEXT PRIMARY KEY,
-                playlist_id TEXT NOT NULL,
-                video_id TEXT NOT NULL,
-                thumbnail_url TEXT DEFAULT '',
-                UNIQUE(playlist_id, video_id)
-            )
-        ''')
-        # (Data migration script removed per user request)
-
-
-_db_initialized = False
+    server_storage.initialize(get_db)
 
 
 def _ensure_db():
-    """Lazy DB init on first request instead of at import time."""
+    """Keep startup lazy and serialize concurrent first requests."""
     global _db_initialized
     if not _db_initialized:
-        init_db()
-        _db_initialized = True
+        with _db_init_lock:
+            if not _db_initialized:
+                init_db()
+                _db_initialized = True
+
 
 # /proxy/, /alexa/play_queue/, and the skill's 'started' webhook can each
 # record the same track within one play cycle. Every push calls get_song +
@@ -1229,8 +1177,8 @@ def _jam_cache():
 
 from jam_members import JamMembers
 from jam_rooms import JamRooms, JamConflict
-_jam_members = JamMembers(get_db)
-_jam_rooms = JamRooms(get_db)
+_jam_members = JamMembers(get_db, schema_key=lambda: DB_FILE)
+_jam_rooms = JamRooms(get_db, schema_key=lambda: DB_FILE)
 
 def _jam_membership():
     token = session.get('jam')
@@ -1294,12 +1242,16 @@ def _jam_purge_token(token):
 
 
 def _jam_open(user_id=None):
-    """Start this identity's jam (revoking its previous one) and return the token."""
+    """Create a room without allowing a concurrent or stale start to erase one."""
     token = secrets.token_urlsafe(24)
     now = time.time()
     clause = 'user_id IS NULL' if user_id is None else 'user_id = ?'
     params = () if user_id is None else (user_id,)
     with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute(f'SELECT 1 FROM jam_tokens WHERE {clause} AND created_at >= ?',
+                        params + (now - JAM_MAX_AGE,)).fetchone():
+            raise JamConflict('A Jam is already active. Open it to manage the invitation.')
         conn.execute(f'DELETE FROM jam_tokens WHERE {clause}', params)
         conn.execute('INSERT INTO jam_tokens (token, created_at, user_id) VALUES (?, ?, ?)', (token, now, user_id))
         conn.commit()
@@ -1357,7 +1309,7 @@ def _valid_key_supplied():
 
 def _jam_url(token):
     base = PUBLIC_BASE_URL or request.url_root.rstrip('/')
-    return f"{base}/j/{token}"
+    return f"{base}/j/{_jam_members.invite(token)}"
 
 
 # Anonymous browsers may control the independent room and browse public music.
@@ -1865,50 +1817,10 @@ def _get_ytmusic():
             _YT_CACHE.set(tid, inst)
         return inst
 
-class _IdentitySlotCache:
-    """A TTL value and a single-flight lock per identity.
+from feed_cache import FeedCache
 
-    Personalized feeds cannot share one global entry: whoever hits the route next
-    would be served somebody else's library. Rebuild locks are per identity for the
-    same reason -- one account's slow rebuild must not make the others wait."""
-
-    def __init__(self, maxsize=64):
-        self._guard = threading.Lock()
-        self._slots = collections.OrderedDict()
-        self._maxsize = max(1, maxsize)
-        self._locks = [threading.Lock() for _ in range(64)]
-
-    def _slot(self, identity):
-        with self._guard:
-            slot = self._slots.get(identity)
-            if slot is None:
-                slot = self._slots[identity] = {'built_at': 0.0, 'lock': self._locks[hash(identity) % len(self._locks)],
-                                                'value': None}
-            self._slots.move_to_end(identity)
-            while len(self._slots) > self._maxsize:
-                self._slots.popitem(last=False)
-            return slot
-
-    def lock(self, identity):
-        return self._slot(identity)['lock']
-
-    def get(self, identity):
-        slot = self._slot(identity)
-        return slot['value'], time.time() - slot['built_at']
-
-    def set(self, identity, value):
-        slot = self._slot(identity)
-        slot['value'] = value
-        slot['built_at'] = time.time()
-
-    def drop(self, identity):
-        with self._guard:
-            self._slots.pop(identity, None)
-
-
-# Home-feed cache, keyed by identity: one account's personalized shelf must never
-# be served to the next account that reaches the same code path.
-_home_cache = _IdentitySlotCache()
+_home_cache = FeedCache(force_after=30, wait=8)
+_recs_cache = FeedCache(force_after=60)
 
 _YT_HOME_CACHE = _BoundedCache(name="account_ytmusic_clients")
 _YT_HOME_CACHE_LOCK = threading.Lock()
@@ -2129,23 +2041,29 @@ def _liked_cache(identity=None):
     return _liked_songs_registry.state_for(identity or _current_identity())
 
 
+def _credential_stamp(path):
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+        return stat.st_ino, stat.st_mtime_ns
+    except OSError:
+        return None
+
+
 def _get_ytmusic_home(identity=None):
     """A cached YTMusic client carrying *this identity's* YouTube Music session."""
     identity = identity or _current_identity()
     auth_file = _yt_auth_file(identity)
-    try:
-        current_mtime = os.path.getmtime(auth_file) if auth_file else 0
-    except OSError:
-        current_mtime = 0
+    current_mtime = _credential_stamp(auth_file)
     # ytmusicapi's requests.Session is not thread-safe, so clients are cached per
     # (identity, thread) rather than per thread -- a warm owner client must not be
     # handed to an account thread.
     key = (identity, threading.get_ident())
     with _YT_HOME_CACHE_LOCK:
-        if current_mtime > _YT_HOME_CACHE_MTIME.get(identity, 0):
+        if current_mtime != _YT_HOME_CACHE_MTIME.get(identity):
             _YT_HOME_CACHE.drop(lambda cached, wanted=identity: cached[0] == wanted)
             _YT_HOME_CACHE_MTIME[identity] = current_mtime
-            _home_cache.drop(identity)
             _liked_cache(identity).clear()
         inst = _YT_HOME_CACHE.get(key)
         if inst is None:
@@ -2221,9 +2139,9 @@ def _invalidate_youtube_auth_caches(identity=None):
     with _YT_HOME_CACHE_LOCK:
         _YT_HOME_CACHE.drop(lambda cached, wanted=identity: cached[0] == wanted)
         path = _youtube_credentials.path_for(identity)
-        _YT_HOME_CACHE_MTIME[identity] = (os.path.getmtime(path)
-                                          if path and os.path.isfile(path) else 0)
+        _YT_HOME_CACHE_MTIME[identity] = _credential_stamp(path)
     _home_cache.drop(identity)
+    _recs_cache.drop(identity)
 
 
 def _remember_youtube_session(identity, headers_raw):
@@ -4613,94 +4531,10 @@ def _prepare_stream_list_cache(query: str, filter_name: str = 'songs'):
         event.set()
 
 
-def _thumbnail_url(thumbnail):
-    if isinstance(thumbnail, dict):
-        return thumbnail.get('url', '')
-    if isinstance(thumbnail, str):
-        return thumbnail
-    return ''
-
-
-def _thumbnail_metadata(thumbnail):
-    if isinstance(thumbnail, dict):
-        return thumbnail
-    url = _thumbnail_url(thumbnail)
-    if not url:
-        return None
-    return {'url': url, 'width': 0, 'height': 0}
-
-
-_GENERIC_ARTIST_LABELS = frozenset({
-    'release', 'releases', 'album', 'song', 'music', 'video',
-})
-
-
-def _clean_artist_credit(value):
-    """Return a real artist credit, not a generic YouTube metadata label."""
-    artist = str(value or '').strip()
-    # Check the suffix without its leading space: stripping the whole string
-    # first (as a previous version did) eats that leading space off an artist
-    # name that is *only* "- Topic" (e.g. a channel literally named " - Topic"),
-    # so `artist.endswith(' - Topic')` would miss it after the strip. Slicing
-    # off the space-less "- Topic" always matches regardless of what preceded it.
-    if artist.endswith('- Topic'):
-        artist = artist[:-len('- Topic')].strip()
-    return '' if artist.casefold() in _GENERIC_ARTIST_LABELS else artist
-
-
-def _artist_credit_from_list(artists, fallback=''):
-    """Join a ytmusicapi 'artists' list into a display credit, dropping any
-    entry that's a "- Topic" channel name or generic label (see
-    _clean_artist_credit) instead of a real artist name. Search/radio/chart
-    results can carry these -- most commonly on 'videos'-filter hits, where
-    the parsed artist is really the uploading channel -- and joining them
-    unfiltered is what shows the wrong artist for those tracks."""
-    names = [cleaned for a in (artists or [])
-             if isinstance(a, dict) and (cleaned := _clean_artist_credit(a.get('name')))]
-    return " and ".join(names) if names else fallback
-
-
-def _artist_entries_from_item(item, fallback_artist=''):
-    """Return cleaned structured credits from a browser/catalog track item.
-
-    Different YT Music responses call the channel identifier ``id``,
-    ``browseId`` or ``channelId``. Keep all of those at the queue boundary so
-    the now-playing page never has to guess an artist from display text.
-    """
-    raw_artists = item.get('artists') if isinstance(item, dict) else []
-    entries = []
-    fallback_id = str((item or {}).get('artist_id') or
-                      (item or {}).get('artistId') or
-                      (item or {}).get('channelId') or
-                      (item or {}).get('channel_id') or '').strip()
-    for raw in raw_artists or []:
-        if isinstance(raw, str):
-            name, artist_id = _clean_artist_credit(raw), ''
-        elif isinstance(raw, dict):
-            name = _clean_artist_credit(raw.get('name'))
-            artist_id = str(raw.get('id') or raw.get('browseId') or
-                             raw.get('channelId') or raw.get('channel_id') or '').strip()
-        else:
-            continue
-        if name:
-            entries.append({'name': name, 'id': artist_id})
-    if entries and fallback_id and not any(entry['id'] for entry in entries):
-        entries[0]['id'] = fallback_id
-    if not entries:
-        artist_id = fallback_id
-        fallback = _clean_artist_credit(fallback_artist or (item or {}).get('artist'))
-        if fallback:
-            entries.append({'name': fallback, 'id': artist_id})
-    return entries
-
-
-def _track_artist_fields(item):
-    """Normalize display + structured artist fields for queue snapshots."""
-    item = item if isinstance(item, dict) else {}
-    fallback = str(item.get('artist') or '').strip()
-    entries = _artist_entries_from_item(item, fallback)
-    artist = _artist_credit_from_list(entries, fallback=fallback)
-    return artist, entries
+from track_metadata import (
+    _artist_credit_from_list, _artist_entries_from_item, _clean_artist_credit,
+    _thumbnail_metadata, _thumbnail_url, _track_artist_fields,
+)
 
 
 def _metadata_from_queue(video_id):
@@ -8132,237 +7966,6 @@ def remote_page():
 
 # ---- Jam endpoints ----
 
-@app.route("/alexa/jam/start/", methods=["POST"])
-def jam_start():
-    """Owner-only (session or API key — guests can't reach /alexa/jam/*).
-    Mints a fresh share token; any previous jam is revoked in the same step."""
-    if _jam_membership():
-        return jsonify(error='Leave your current Jam before starting another.'), 409
-    _clear_stale_jam_cookie()
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify(error='Expected a JSON object.'), 400
-    device_id = body.get('device_id')
-    serial = _jam_device_serial(claim=device_id if isinstance(device_id, str) else '')
-    if not serial:
-        return error_response(
-            'No playback device. Play something in this browser or link an Alexa '
-            'device, then start the jam again.', 409)
-    with _np_lock:
-        seed = _np_snapshot(serial)
-        output = _playback_output.snapshot()
-        _now_playing.pop('_jam_keep_playing_room', None)
-    echo = None
-    if output['playback_output'] == 'alexa' and not serial.startswith('mobile:'):
-        devices, _ = alexa_remote.remote.devices(refresh=False)
-        device = next((row for row in devices or [] if row.get('serial') == serial), {})
-        user = _mu_web_identity() or {}
-        echo = dict(serial=serial, identity=_PLAYER_IDENTITY.get(),
-                    name=device.get('name') or 'Alexa', username=user.get('username') or 'Host')
-    token = _jam_open(_jam_identity_id())
-    seed['queue'] = [row for row in seed.get('queue', []) if _valid_video_id(row.get('video_id'))]
-    seed['queue_index'] = next((i for i, row in enumerate(seed['queue']) if row.get('video_id') == seed.get('video_id')), 0)
-    _jam_members.ensure()
-    local_output = serial.removeprefix('mobile:') if serial.startswith('mobile:') else ''
-    try:
-        _jam_rooms.start(token, seed, local_output, echo=echo)
-    except JamConflict as exc:
-        _jam_close_all(_jam_identity_id())
-        return error_response(str(exc), 409)
-    if echo:
-        _jam_drive(token)
-    if isinstance(device_id,str) and device_id and isinstance(body.get('devices'),list):
-        user=_mu_web_identity()
-        try:
-            _jam_rooms.presence(token,device_id,None,body.get('name') or 'This phone',
-                details={'username':(user or {}).get('username','Host'),'kind':body.get('kind','phone'),
-                         'identity':_player_identity_for_user_id(user['id']) if user else 'owner','devices':body['devices'][:32]},status=body.get('status'))
-        except JamConflict as exc:
-            _jam_close_all(_jam_identity_id())
-            return error_response(str(exc),409)
-        _jam_drive(token)
-    return jsonify({'ok': True, 'active': True, 'url': _jam_url(token)})
-
-
-def _restore_jam_playback(token, playback, browser_id):
-    """Install the final Jam queue under the account's playback lock."""
-    output = _playback_output.snapshot()
-    queue = playback['queue']
-    index = playback['queue_index']
-    track = queue[index] if 0 <= index < len(queue) else {}
-    echo_video = _now_playing.get('video_id')
-    keep_echo = (bool(echo_video) and output['playback_output'] == 'alexa'
-                 and _now_playing.get('playing'))
-    _now_playing['_jam_keep_playing_room'] = token
-    if _now_playing.get('_jam_driver_room') == token:
-        _now_playing.pop('_jam_driver_room', None)
-    if keep_echo:
-        # Jam has an independent playback clock. Keep the Echo's active
-        # stream and use its actual track to anchor the returned queue.
-        if track.get('video_id') != echo_video:
-            index = next((i for i, row in enumerate(queue) if row['video_id'] == echo_video), -1)
-            if index == -1:
-                index = max(0, playback['queue_index'])
-                current = {key: _now_playing[key] for key in
-                           ('video_id', 'title', 'artist', 'artists', 'thumbnail', 'duration_ms')
-                           if key in _now_playing}
-                queue = queue[:index] + [current] + queue[index:]
-        _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True)
-        return
-
-    online = {device['id'] for device in _mobile_devices.list()}
-    targets = playback.get('targets', {})
-    selected = {device for device in playback['selected'] if not targets.get(device, '').startswith('alexa:')}
-    browser_selected = (isinstance(browser_id, str) and browser_id.startswith('browser-')
-                        and browser_id in online and browser_id in selected)
-    owner = output['output_owner'] if output['playback_output'] == 'phone' else ''
-    if not owner and browser_selected and not _now_playing.get('playing'):
-        owner = browser_id
-    playing = False
-    if owner in online and not output['handoff_pending']:
-        try:
-            # The new token rejects old queue reports and makes the existing
-            # renderer hydrate the final Jam queue via normal handoff polling.
-            _playback_output.select_idle_phone(owner, output['output_token'])
-            playing = bool(track and playback['playing'] and owner in selected)
-        except OutputConflict:
-            pass
-
-    _now_playing.pop('_playback_error_event', None)
-    _now_playing.update(queue=queue, queue_index=index, queue_web_dirty=True,
-        video_id=track.get('video_id', ''), title=track.get('title', ''),
-        artist=track.get('artist', ''), artists=track.get('artists', []),
-        thumbnail=track.get('thumbnail', ''), duration_ms=track.get('duration_ms', 0),
-        playing=playing, playback_confirmed=not playing, playback_processing=playing,
-        playback_instance=None, playback_error=None, updated_at=time.time(),
-        playback_revision=int(_now_playing.get('playback_revision', 0)) + 1)
-    _reset_progress(playback['position_ms'])
-    _bump_playback_generation()
-
-
-@app.route("/alexa/jam/stop/", methods=["POST"])
-def jam_stop():
-    """Revoke the invite and hand the final playback state back to the host."""
-    if _jam_membership():
-        return jsonify(error='Only the host can end this Jam.'), 403
-    token = _jam_active_token(_jam_identity_id())
-    if token:
-        body = request.get_json(silent=True)
-        browser_id = body.get('device_id') if isinstance(body, dict) else None
-        with _np_lock:
-            try:
-                playback = _jam_rooms.transact(token, close=True)
-            except PermissionError:
-                return jsonify(ok=True, active=False, keep_playing=True)
-            except JamConflict:
-                # An old invite can exist without a playback record.
-                _jam_purge_token(token)
-                return jsonify(ok=True, active=False, keep_playing=True)
-            _restore_jam_playback(token, playback, browser_id)
-        _jam_cache().pop(token, None)
-        _jam_prune_records()
-        _notify_sse()
-    return jsonify(ok=True, active=False, keep_playing=True)
-
-
-@app.route("/alexa/jam/status/", methods=["GET"])
-def jam_status():
-    token = _jam_active_token(_jam_identity_id())
-    if not token:
-        return jsonify({'active': False})
-    return jsonify({'active': True, 'url': _jam_url(token)})
-
-
-@app.route("/alexa/jam/qr/", methods=["GET"])
-def jam_qr():
-    token = _jam_active_token(_jam_identity_id())
-    if not token:
-        return jsonify({'error': 'no active jam'}), 404
-    try:
-        import io
-        import qrcode
-        import qrcode.image.svg
-    except Exception:
-        logger.exception("qrcode package is unavailable")
-        return jsonify({'error': 'QR generation is unavailable'}), 503
-
-    img = qrcode.make(_jam_url(token), image_factory=qrcode.image.svg.SvgImage)
-    out = io.BytesIO()
-    img.save(out)
-    resp = Response(out.getvalue(), mimetype='image/svg+xml')
-    resp.headers['Cache-Control'] = 'no-store'
-    return resp
-
-
-_JAM_ENDED_HTML = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Jam ended</title>
-<style>
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:#0a0a0a; color:#eee; font-family:system-ui,-apple-system,sans-serif; }
-  .card { text-align:center; padding:32px; }
-  .card h1 { font-size:1.3rem; margin:0 0 8px; }
-  .card p { color:#999; font-size:.9rem; margin:0; }
-</style></head>
-<body><div class="card"><h1>This jam has ended</h1>
-<p>The link is no longer active. Ask the host for a new one.</p></div></body></html>"""
-
-
-@app.route('/.well-known/assetlinks.json')
-def android_asset_links():
-    # Public certificate only; the private signing key stays in GitHub Actions.
-    return jsonify([{'relation': ['delegate_permission/common.handle_all_urls'],
-        'target': {'namespace': 'android_app', 'package_name': 'in.synthora.musicbox',
-        'sha256_cert_fingerprints': ['F9:5F:9D:C7:05:DC:75:11:BE:87:C3:8E:83:F8:F0:AA:F7:1F:AE:61:AD:25:41:FB:F8:64:FE:2A:D2:F4:92:3C']}}])
-
-
-@app.route("/jam-invite/<token>", methods=["GET", "POST"])
-@app.route("/j/<token>", methods=["GET", "POST"])
-@app.route("/jam/<token>", methods=["GET", "POST"])
-def jam_join(token):
-    if not _jam_token_valid(token):
-        return _no_store(app.make_response((_JAM_ENDED_HTML, 410)))
-    if request.method == 'GET':
-        return _no_store(app.make_response(render_template('jam_invite.html', token=token)))
-    if not request.is_json:
-        return jsonify(error='Use the Join Jam button.'), 415
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify(error='Expected a JSON object.'), 400
-    user_id = _jam_identity_id()
-    entry = _jam_cache()[token]
-    if (_logged_in() or _valid_key_supplied()) and entry['user_id'] == user_id:
-        return jsonify(ok=True, host=True)
-    if session.get('jam') and session['jam'] != token and _jam_membership():
-        return jsonify(error='Leave your current Jam before joining another.'), 409
-    if _jam_active_token(user_id) and _logged_in():
-        return jsonify(error='End your current Jam before joining another.'), 409
-    device_id = body.get('device_id', '')
-    if not isinstance(device_id, str) or len(device_id) > 128:
-        return jsonify(error='Invalid device.'), 400
-    user = _mu_web_identity()
-    name = (user or {}).get('username') or 'Guest'
-    if not user and not _logged_in():
-        if not session.get('jam_guest_identity'):
-            session['jam_guest_identity'] = 'guest:' + secrets.token_urlsafe(24)
-        user_id = session['jam_guest_identity']
-    try:
-        member = _jam_members.join(token, user_id, name, device_id, session.get('jam_member'))
-    except PermissionError as exc:
-        return jsonify(error=str(exc)), 403
-    session['jam'] = token
-    session['jam_member'] = member
-    if body.get('listen') is True and device_id:
-        devices=[d for d in body.get('devices',[]) if isinstance(d,dict) and d.get('kind')=='phone'] if isinstance(body.get('devices'),list) else []
-        _jam_rooms.presence(token,device_id,member,body.get('name') or 'Phone',
-            details={'username':name,'kind':'phone','identity':_player_identity_for_user_id(user['id']) if user else None,
-                     'devices':devices or [{'id':'phone','kind':'phone','name':body.get('name') or 'Phone','active':True,'online':True}]})
-        _jam_rooms.attach_phone(token,member,device_id)
-        _jam_drive(token)
-    return jsonify(ok=True, host=False)
-
-
 
 _jam_echo_driver = None
 _jam_echo_driver_lock = threading.Lock()
@@ -8502,50 +8105,6 @@ def _jam_access_token():
     return None, None
 
 
-@app.route('/jam-room/', methods=['GET'])
-def jam_room_page():
-    token, member = _jam_access_token()
-    if not token:
-        return _no_store(app.make_response((_JAM_ENDED_HTML, 410)))
-    return _no_store(redirect('/?jam=1'))
-
-
-@app.route('/api/jam/audio/<video_id>', methods=['GET', 'HEAD'])
-def jam_audio(video_id):
-    token, member = _jam_access_token()
-    if not token:
-        return jsonify(error='Your Jam access has ended.'), 403
-    try:
-        state = _jam_rooms.transact(token, member=member['id'] if member else None)
-    except (PermissionError, JamConflict) as exc:
-        return jsonify(error=str(exc)), 403
-    if not _valid_video_id(video_id) or not any(row['video_id'] == video_id for row in state['queue']):
-        return jsonify(error='This song is not in the Jam.'), 403
-    entry = _jam_cache()[token]
-    _PLAYER_IDENTITY.set(_player_identity_for_user_id(entry['user_id']) if entry['user_id'] else 'owner')
-    response = _serve_youtube_stream(video_id)
-    if isinstance(response, Response) and request.method != 'HEAD':
-        original = response.response
-        member_id = member['id'] if member else None
-        user_id = member['user_id'] if member else None
-        def guarded_audio():
-            checked = 0
-            try:
-                for chunk in original:
-                    now = time.monotonic()
-                    if now - checked >= 1:
-                        checked = now
-                        if not _jam_token_valid(token) or member_id and not _jam_members.get(member_id, token, user_id):
-                            break
-                    yield chunk
-            finally:
-                close = getattr(original, 'close', None)
-                if close:
-                    close()
-        response.response = guarded_audio()
-    return response
-
-
 from jam_preparation import JamPreparation
 _jam_preparation = JamPreparation(_jam_rooms, _jam_token_valid,
     lambda video: asyncio.run(Supporting.get_radio_queue(video)),
@@ -8559,291 +8118,32 @@ def _jam_prepare(token, playback, expand=False):
     _jam_preparation.schedule(token,playback,identity,expand)
 
 
-@app.route('/api/jam/state/', methods=['GET'])
-def jam_state():
-    token, member = _jam_access_token()
-    if not token:
-        return jsonify(active=False, revoked=bool(session.get('jam')),
-                       keep_playing=bool(_now_playing.get('_jam_keep_playing_room')))
-    try:
-        playback = _jam_rooms.transact(token, member=member['id'] if member else None)
-        _jam_drive(token)
-        _jam_prepare(token,playback,expand=bool(playback['queue']) and len(playback['queue'])-playback['queue_index']<=2)
-        playback = _jam_rooms.presented(token, playback)
-    except (JamConflict, PermissionError) as exc:
-        return jsonify(error=str(exc)), 409
-    if (request.args.get('queue_epoch') == playback['queue_epoch'] and
-            request.args.get('queue_version') == str(playback['queue_version'])):
-        playback.pop('queue', None)
-    members = _jam_members.list(token)
-    host = member is None
-    unique_members = {}
-    for participant in members:
-        unique_members.setdefault(participant['user_id'] or participant['id'], participant)
-    device = request.args.get('device_id', '')
-    outputs = _jam_rooms.outputs(token)
-    return _no_store(jsonify(active=True, host=host, url=_jam_url(token), playback=playback,
-        host_name=next((json.loads(o['details']).get('username') for o in outputs if o['member'] is None and json.loads(o['details']).get('username')), 'Host'),
-        participants=[{'id': m['id'] if host else 'participant-'+str(i), 'name':m['name']} for i,m in enumerate(unique_members.values())],
-        local_sync_key=hmac.new(str(app.secret_key).encode(),('jam-local-sync:'+token+':'+','.join(sorted(m['id'] for m in members))).encode(),hashlib.sha256).hexdigest(),
-        members=[{'id': m['id'], 'name': m['name']} for m in unique_members.values()] if host else [],
-        error=next((o['error'] for o in outputs if o['device'] in playback['selected'] and o['error']),None) if not playback['playback_confirmed'] else None,
-        outputs=[dict(device=o['device'], name=o['name'], online=_jam_rooms.online(o), error=o['error'] or json.loads(o['status']).get('volume_error',''),
-            username=o['member_name'] or json.loads(o['details']).get('username','Host'),
-            volume=json.loads(o['status']).get('volume'),playing=bool(json.loads(o['status']).get('playing')),
-            processing=bool(json.loads(o['status']).get('processing')),confirmed=bool(json.loads(o['status']).get('confirmed')),kind=json.loads(o['details']).get('kind','phone'),
-            devices=json.loads(o['details']).get('devices',[])) for o in outputs if _jam_rooms.online(o)],
-        listen=device in playback['selected'],
-        member_count=len({m['user_id'] or m['id'] for m in members}) + 1))
-
-
-@app.route('/api/jam/presence/', methods=['POST'])
-def jam_presence():
-    token, member = _jam_access_token()
-    if not token:
-        return jsonify(error={'code':'jam_access_revoked', 'message':'Your Jam access has ended.'}), 403
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify(error='Expected a JSON object.'), 400
-    device = body.get('device_id')
-    if not isinstance(device, str) or not 1 <= len(device) <= 128 or member and member['device_id'] != device:
-        return jsonify(error='This device has not joined the Jam.'), 403
-    try:
-        _jam_rooms.presence(token, device, member['id'] if member else None,
-            body.get('name') or 'Audio player', body.get('error') or '',
-            details={'username': member['name'] if member else (_mu_web_identity() or {}).get('username','Host'),
-                     'kind':'alexa' if body.get('kind')=='alexa' else 'phone',
-                     'identity':_player_identity_for_user_id(_mu_web_identity()['id']) if _mu_web_identity() else ('owner' if member is None else None),
-                     'devices':body.get('devices',[])[:32] if isinstance(body.get('devices',[]),list) else []},
-            status=body.get('status'),ack=body.get('ack'))
-    except JamConflict as exc:
-        return jsonify(error=str(exc)),409
-    except (ValueError, TypeError) as exc:
-        return jsonify(error=str(exc)),400
-    except PermissionError as exc:
-        return jsonify(error=str(exc)), 403
-    _jam_drive(token)
-    return jsonify(ok=True, commands=_jam_rooms.device_commands(token,device,member['id'] if member else None))
-
-
-@app.route('/api/jam/control/', methods=['POST'])
-def jam_control():
-    token, member = _jam_access_token()
-    if not token:
-        return jsonify(error={'code':'jam_access_revoked', 'message':'Your Jam access has ended.'}), 403
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify(error='Expected a JSON object.'), 400
-    action = body.get('action')
-    if not isinstance(action, str) or not action:
-        return jsonify(error='Choose a Jam action.'), 400
-    if action == 'configure':
-        catalog = _jam_rooms.outputs(token)
-        allowed = {o['device'] for o in catalog if _jam_rooms.online(o)}
-        targets=body.get('targets',{})
-        if not isinstance(targets,dict) or any(not isinstance(value,str) or not any(o['device']==key and _jam_rooms.online(o) and any(isinstance(d,dict) and d.get('id')==value and d.get('online',True) for d in json.loads(o['details']).get('devices',[])) for o in catalog) for key,value in targets.items()):
-            return jsonify(error='Choose a connected participant device.'),400
-        selected = body.get('selected')
-        if not isinstance(selected, list) or any(not isinstance(d, str) or d not in allowed for d in selected):
-            return jsonify(error='Choose a connected Jam output.'), 400
-    try:
-        if action == 'volume':
-            _jam_rooms.volume(token,body.get('device_id'),body.get('value'),member['id'] if member else None)
-            return jsonify(ok=True)
-        state = _jam_rooms.transact(token, action, body, member['id'] if member else None)
-        _jam_drive(token)
-        if action in ('queue','select','next','previous','play','retry','radio'):
-            _jam_prepare(token,state,expand=action=='radio' or action=='queue' and len(state['queue'])==1)
-        state = _jam_rooms.presented(token,state)
-    except PermissionError as exc:
-        return jsonify(error=str(exc)), 403
-    except JamConflict as exc:
-        return jsonify(error=str(exc)), 409
-    except (ValueError, TypeError) as exc:
-        return jsonify(error=str(exc)), 400
-    return jsonify(ok=True, playback=state)
-
-
-@app.route('/alexa/jam/remove/', methods=['POST'])
-def jam_remove_member():
-    token = _jam_active_token(_jam_identity_id())
-    if not token or not (_logged_in() or _valid_key_supplied()):
-        return jsonify(error='Only the host can remove participants.'), 403
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify(error='Expected a JSON object.'), 400
-    member_id = body.get('member_id')
-    if not isinstance(member_id, str):
-        return jsonify(error='Choose a participant.'), 400
-    if not _jam_members.remove(token, member_id):
-        return jsonify(error='Participant not found.'), 404
-    return jsonify(ok=True)
-
-
-_jam_home_cache = {'built_at': 0, 'data': None}
-_jam_home_lock = threading.Lock()
-_JAM_HOME_TTL = 5 * 60
-
-
-def _jam_chart_items(raw_items):
-    items = []
-    for raw in raw_items or []:
-        item = home_feed.normalize_track(raw)
-        if not item:
-            continue
-        # These are public catalog tracks; account-writing actions remain off.
-        item['capabilities'] = {
-            'play': True,
-            'like': False,
-            'queue': False,
-            'playlist': False,
-        }
-        items.append(item)
-    return items[:24]
-
-
-def _jam_public_home_items(raw_items):
-    """Normalize anonymous YouTube Music Home items for the guest feed.
-
-    Public Home is the fallback when regional Charts are unavailable. Cards
-    retain their public album/artist/playlist targets, but no account-writing
-    capability is exposed.
-    """
-    items = []
-    for raw in raw_items or []:
-        item = home_feed.normalize_home_item(raw)
-        if not item or not (item.get('play') or {}).get('videoId') and not (item.get('play') or {}).get('playlistId'):
-            continue
-        item['capabilities'] = {
-            'play': True,
-            'like': False,
-            'queue': False,
-            'playlist': False,
-        }
-        items.append(item)
-    return items[:24]
+from jam_discovery import build_india_home
+from jam_routes import register_jam_routes
 
 
 def _build_jam_india_home():
-    """Build a public, anonymous, India-only discovery feed.
-
-    This never calls the authenticated YTMusic client and never reads local
-    history, likes, playlists, or any other host preference signal.
-    """
-    shelves = []
-    try:
-        charts = _get_ytmusic().get_charts('IN') or {}
-        for key, shelf_id, title, layout in (
-                ('songs', 'india-top-songs', 'Top songs in India', 'cards'),
-                ('videos', 'india-music-videos', 'Popular music videos in India', 'wide_cards')):
-            section = charts.get(key) or {}
-            items = _jam_chart_items(section.get('items') or [])
-            if not items:
-                continue
-            shelves.append({
-                'id': shelf_id,
-                'title': title,
-                'subtitle': 'Anonymous recommendations · India',
-                'layout': layout,
-                'source': 'public_india_charts',
-                'actions': {'playAll': False, 'showAll': False},
-                'filters': ['all'],
-                'items': items,
-            })
-    except Exception:
-        # A charts failure (e.g. YouTube blocking the anonymous request) must
-        # not prevent the public-home fallback below from running.
-        logger.warning('anonymous India jam charts failed, trying public home', exc_info=True)
-
-    # Charts are occasionally empty from YouTube Music's anonymous endpoint.
-    # Public Home remains anonymous and gives a Jam usable discovery shelves
-    # instead of leaving the shared main UI with an empty-state screen.
-    if not shelves:
-        try:
-            home_sections = _get_ytmusic().get_home(limit=40) or []
-        except Exception:
-            logger.warning('anonymous public home failed for jam feed', exc_info=True)
-            home_sections = []
-        for index, section in enumerate(home_sections):
-            items = _jam_public_home_items(section.get('contents') or [])
-            if not items:
-                continue
-            shelves.append({
-                'id': f'public-home-{index}',
-                'title': str(section.get('title') or 'Popular on YouTube Music'),
-                'subtitle': 'Public music discovery',
-                'layout': 'cards',
-                'source': 'public_youtube_home',
-                'actions': {'playAll': False, 'showAll': False},
-                'filters': ['all'],
-                'items': items,
-            })
-    return {
-        'schemaVersion': home_feed.SCHEMA_VERSION,
-        'generatedAt': int(time.time()),
-        'partial': False,
-        'stale': False,
-        'filters': [{'id': 'all', 'label': 'All'}],
-        'shelves': shelves,
-    }
+    return build_india_home(_get_ytmusic)
 
 
-@app.route('/api/jam/session/', methods=['GET'])
-def jam_guest_session():
-    """The guest handshake: what the room plays and where it plays.
-
-    The jam cookie has already bound this request to the host's identity, so
-    `status` and the playback target describe the host's account. A guest has
-    no session of its own, which is why availability is decided by the
-    resolved target — an Echo *or* the host's live browser — rather than by
-    the guest's Amazon login.
-    """
-    status = alexa_remote.remote.status()
-    serial = _jam_device_serial()
-    now_playing = None
-    if serial:
-        with _np_lock:
-            now_playing = _jam_safe_now_playing(_np_snapshot(serial))
-    return jsonify({
-        'status': {
-            'configured': bool(status.get('configured')),
-            'logged_in': bool(status.get('logged_in')),
-        },
-        'device_available': bool(serial),
-        'serial': 'jam' if serial else '',
-        'now_playing': now_playing,
-    })
-
-
-@app.route('/api/jam/home/', methods=['GET'])
-def jam_guest_home():
-    with _jam_home_lock:
-        age = time.time() - _jam_home_cache['built_at']
-        if _jam_home_cache['data'] is not None and age < _JAM_HOME_TTL:
-            return jsonify(_jam_home_cache['data'])
-        try:
-            data = _build_jam_india_home()
-        except Exception:
-            logger.exception('anonymous India jam feed failed')
-            data = _jam_home_cache['data'] or {
-                'schemaVersion': home_feed.SCHEMA_VERSION,
-                'generatedAt': int(time.time()),
-                'partial': True,
-                'stale': False,
-                'filters': [{'id': 'all', 'label': 'All'}],
-                'shelves': [],
-            }
-        _jam_home_cache['data'] = data
-        _jam_home_cache['built_at'] = time.time()
-        return jsonify(data)
-
-
-@app.route('/api/jam/leave/', methods=['POST'])
-def jam_guest_leave():
-    _jam_members.leave(session.get('jam_member'))
-    session.pop('jam_member', None)
-    session.pop('jam', None)
-    return jsonify({'ok': True})
+register_jam_routes(
+    app,
+    jam_members=_jam_members, rooms=_jam_rooms, cache=_jam_cache, membership=_jam_membership,
+    identity_id=_jam_identity_id, access_token=_jam_access_token, token_valid=_jam_token_valid,
+    active_token=_jam_active_token, url=_jam_url, open_room=_jam_open, close_all=_jam_close_all,
+    prune_records=_jam_prune_records, purge_token=_jam_purge_token,
+    clear_stale_jam_cookie=_clear_stale_jam_cookie,
+    logged_in=_logged_in, valid_key_supplied=_valid_key_supplied,
+    mu_web_identity=_mu_web_identity, player_identity_for_user_id=_player_identity_for_user_id,
+    player_identity=_PLAYER_IDENTITY, no_store=_no_store, valid_video_id=_valid_video_id,
+    error_response=error_response,
+    device_serial=_jam_device_serial, drive=_jam_drive, prepare=_jam_prepare,
+    safe_now_playing=_jam_safe_now_playing, np_lock=_np_lock, np_snapshot=_np_snapshot,
+    jam_now_playing=_now_playing, mobile_devices=_mobile_devices,
+    playback_output=_playback_output, reset_progress=_reset_progress,
+    bump_playback_generation=_bump_playback_generation, notify_sse=_notify_sse,
+    serve_youtube_stream=_serve_youtube_stream, build_jam_india_home=_build_jam_india_home,
+)
 
 
 @app.route("/alexa/status/", methods=["GET"])
@@ -10468,6 +9768,30 @@ def alexa_state_event():
         logger.info('[echo-event-timing] event=%s callback_delivery_ms=%.0f',
                     event, max(0, time.time() - event_at) * 1000)
     event_token = str(body.get('token') or '')
+    if event == 'shuffle':
+        # Authorize the current stream and compare the complete previous order
+        # while holding the playback lock. Never replace rows with client metadata.
+        order = body.get('permutation')
+        before = body.get('before')
+        index = body.get('queue_index')
+        if (not isinstance(order, list) or not isinstance(before, list) or
+                not 0 < len(order) == len(before) <= 5000 or type(index) is not int or
+                not 0 <= index < len(order) or any(type(i) is not int for i in order) or
+                sorted(order) != list(range(len(order)))):
+            return error_response('Invalid shuffle order.', 400)
+        with _np_lock:
+            queue = _now_playing.get('queue') or []
+            if (not event_token or event_token != _now_playing.get('alexa_token') or
+                    _playback_output.snapshot()['playback_output'] != 'alexa' or
+                    _now_playing.get('_jam_driver_room') or
+                    _now_playing.get('queue_index') != index or
+                    _now_playing.get('video_id') != before[index] or
+                    [row.get('video_id') for row in queue] != before):
+                return error_response('The active Echo queue changed.', 409)
+            _now_playing.update(queue=[queue[i] for i in order], queue_index=order.index(index),
+                                queue_web_dirty=True, updated_at=time.time())
+        _notify_sse()
+        return jsonify(ok=True, shuffle_applied=True)
     if event in ('started', 'stopped', 'finished', 'failed'):
         parts = event_token.split('|')
         if len(parts) >= 3 and re.fullmatch(r'i[0-9a-f]{1,20}', parts[2]):
@@ -11070,299 +10394,52 @@ def alexa_state_event():
 
 
 
-# ---- Home feed (categorized recommendation rows) ----
-_HOME_CACHE_TTL = 3 * 60
-_HOME_FORCE_MIN_INTERVAL = 30
+# ---- Personalized discovery ----
+from home_sources import build_home
+from recommendations import build_mix
 
-async def _fetch_home_sources(identity):
-    sources = {}
+CHARTS_COUNTRY = os.environ.get("CHARTS_COUNTRY", "IN")
 
-    # Concurrently fetch ytmusic parts
-    async def get_native_home():
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(lambda: _with_youtube_auth_renewal(
-                    lambda: _get_ytmusic_home(identity).get_home(limit=40), identity)),
-                timeout=home_feed.SOURCE_TIMEOUTS['ytmusic_home'])
-        except Exception as e:
-            logger.warning(f"ytm_home failed: {e}")
-            try:
-                ytm = await asyncio.to_thread(_get_ytmusic)
-                charts = await asyncio.wait_for(asyncio.to_thread(ytm.get_charts, CHARTS_COUNTRY), timeout=10)
-                if not charts:
-                    charts = await asyncio.wait_for(asyncio.to_thread(ytm.get_charts, 'ZZ'), timeout=10)
-                shelves = []
-                for key, label in [('daily', 'Daily Charts'), ('weekly', 'Weekly Charts'), ('videos', 'Trending'), ('artists', 'Top Artists')]:
-                    items = charts.get(key, [])
-                    if items:
-                        shelves.append({'title': label, 'contents': items})
-                if shelves:
-                    return shelves
-            except Exception as fallback_e:
-                logger.warning(f"charts fallback failed: {fallback_e}")
-            return []
-
-    # Add other sources as needed here (library, explore, etc.) if auth is present
-
-    results = await asyncio.gather(get_native_home(), return_exceptions=True)
-    sources['ytm_home'] = results[0] if not isinstance(results[0], Exception) else []
-
-    return sources
 
 @app.route("/api/home/", methods=["GET"])
 def get_home():
-    force = request.args.get('refresh') == '1'
     identity = _current_identity()
 
-    data, age = _home_cache.get(identity)
-    fresh_enough = age < _HOME_CACHE_TTL
+    def build():
+        def personal_home():
+            return _with_youtube_auth_renewal(
+                lambda: _get_ytmusic_home(identity).get_home(limit=40), identity)
+        return asyncio.run(build_home(personal_home, _get_ytmusic, CHARTS_COUNTRY))
 
-    if fresh_enough and data and (not force or age < _HOME_FORCE_MIN_INTERVAL):
-        return jsonify(data)
-
-    # Single flight rebuild, per identity: one account's rebuild must neither block
-    # another account nor hand it a feed built from somebody's library.
-    rebuild = _home_cache.lock(identity)
-    acquired = rebuild.acquire(blocking=False)
-    if not acquired:
-        # If we have stale data, serve it immediately while rebuild happens in background
-        if data:
-            stale_data = copy.deepcopy(data)
-            stale_data['stale'] = True
-            return jsonify(stale_data)
-        # Cold start, we must wait
-        rebuild.acquire()
-
-    try:
-        # Check cache again after acquiring lock in case it was built while waiting
-        data, age = _home_cache.get(identity)
-        fresh_enough = age < _HOME_CACHE_TTL
-        if fresh_enough and data and (not force or age < _HOME_FORCE_MIN_INTERVAL):
-            return jsonify(data)
-
-        sources = asyncio.run(_fetch_home_sources(identity))
-        feed = home_feed.assemble_home_feed(sources)
-
-        _home_cache.set(identity, feed)
-
-        return jsonify(feed)
-    except Exception as e:
-        logger.exception("home feed failed")
-        if data:
-            stale_data = copy.deepcopy(data)
-            stale_data['stale'] = True
-            stale_data['partial'] = True
-            return jsonify(stale_data)
-        # Empty cold start fallback
-        return jsonify({
-            "schemaVersion": home_feed.SCHEMA_VERSION,
-            "generatedAt": int(time.time()),
-            "partial": True,
-            "stale": False,
-            "filters": [{"id": "all", "label": "All"}],
-            "shelves": []
-        })
-    finally:
-        rebuild.release()
-
-
-# ---- Blank-state recommendations (web remote) ----
-# Mixes radios seeded from a couple of randomly chosen recent history tracks,
-# shuffled, so the idle screen varies between visits instead of showing the
-# same deterministic YouTube radio every time. Cold start (no history) falls
-# back to YT Music's charts. Short cache so a refresh a few minutes later gets
-# a fresh mix, without re-hitting YouTube on every single page load.
-_RECS_CACHE_TTL = 3 * 60
-# Floor for forced rebuilds (?refresh=1): the web remote sends refresh=1 on
-# every page load, so several tabs/devices loading within a minute would each
-# fire their own 5-radio YT Music build (and stack up waitress threads behind
-# _recs_lock). Within this window a forced refresh serves the cache instead.
-_RECS_FORCE_MIN_INTERVAL = 60
-# Deliberately shared rather than per identity: this mix is seeded from public charts
-# (the history seed below is currently empty), so splitting it would only multiply the
-# calls to YouTube. Revisit if history-based seeding comes back.
-_recs_cache = {'built_at': 0, 'items': []}
-_recs_lock = threading.Lock()
-
-
-async def _none():
-    return None
-
-
-# Country for the cold-start charts (ISO 3166 alpha-2). Defaults to India so a
-# user with no history yet sees Indian trending music, not a US Top-40 list.
-CHARTS_COUNTRY = os.environ.get("CHARTS_COUNTRY", "IN")
-
-# Well-known, durable YouTube Music videos used purely as radio *seeds* for the
-# cold-start fallback (only reached when there's no history AND charts failed).
-# Diverse mix of timeless global hits so at least some seeds work regardless of
-# region changes or takedowns. get_radio_queue() (get_watch_playlist) is the same
-# stable call used for real playback everywhere else in this app.
-#   - dQw4w9WgXcQ  Rick Astley - Never Gonna Give You Up (global evergreen)
-#   - kXYiU_JCYtU  Nirvana - Smells Like Teen Spirit
-#   - fJ9rUzIMcZQ  Queen - Bohemian Rhapsody
-#   - OPf0YbXqDm0  Mark Ronson - Uptown Funk
-#   - 60ItHLz5WEA  Adele - Rolling in the Deep
-#   - JGwWNGJdvx8  Ed Sheeran - Shape of You
-#   - rhwO7C6jea8  Tones and I - Dance Monkey (global #1 in 56 countries)
-_FALLBACK_SEED_IDS = [
-    'dQw4w9WgXcQ', 'kXYiU_JCYtU', 'fJ9rUzIMcZQ',
-    'OPf0YbXqDm0', '60ItHLz5WEA', 'JGwWNGJdvx8',
-    'rhwO7C6jea8',
-]
-
-
-async def _get_fallback_queue(exclude_ids):
-    for seed in _FALLBACK_SEED_IDS:
-        queue = await Supporting.get_radio_queue(seed)
-        if queue:
-            return [item for item in queue if item.get('video_id') not in exclude_ids]
-    return []
-
-
-async def _build_recommendations():
-    history = []
-    seen_ids = {e['video_id'] for e in history if e.get('video_id')}
-    sys.stderr.write(f"[recs] history has {len(history)} entries\n")
-
-    if not history:
-        sys.stderr.write("[recs] no history -> charts/fallback (generic)\n")
-        sys.stderr.flush()
-        charts = await Supporting.get_charts_queue()
-        pool = charts if charts else await _get_fallback_queue(seen_ids)
-        random.shuffle(pool)
-        return pool[:40]
-
-    # Seed radios from *several* randomly chosen history tracks so the mix is
-    # firmly grounded in what the user actually listens to (e.g. Indian music),
-    # and yields enough tracks to fill the grid without falling through to the
-    # generic fallback. More seeds also means a different mix each refresh.
-    pool = [e['video_id'] for e in history if e.get('video_id')]
-    random.shuffle(pool)
-    # Bias toward recent history (first ~8), but pull up to 5 seeds total.
-    recent = [e['video_id'] for e in history[:8] if e.get('video_id')]
-    random.shuffle(recent)
-    seeds = list(dict.fromkeys(recent[:3] + pool))[:5]
-
-    # return_exceptions so one failed/raising seed radio doesn't abort the whole
-    # build (which would return the stale cache — possibly a generic fallback).
-    radios = await asyncio.gather(
-        *[Supporting.get_radio_queue(s) for s in seeds], return_exceptions=True)
-    ok = sum(1 for r in radios if isinstance(r, list) and r)
-    sys.stderr.write(f"[recs] {len(seeds)} seeds -> {ok} non-empty radios\n")
-    sys.stderr.flush()
-    radios = [r if isinstance(r, list) else None for r in radios]
-
-    mixed, out_ids = [], set()
-    # Interleave the radios so the list reads as one mixed feed rather than
-    # seed-1's whole radio then seed-2's. zip_longest so a shorter/failed radio
-    # on one side doesn't discard the others' results.
-    for group in itertools.zip_longest(*[r or [] for r in radios]):
-        for item in group:
-            if not item:
-                continue
-            vid = item.get('video_id')
-            if vid and vid not in out_ids:
-                out_ids.add(vid)
-                mixed.append(item)
-
-    # Prefer genuinely new tracks (not already in history), then fill with
-    # familiar ones from the same (user-grounded) radios.
-    fresh = [i for i in mixed if i['video_id'] not in seen_ids]
-    familiar = [i for i in mixed if i['video_id'] in seen_ids]
-    random.shuffle(fresh)
-    result = (fresh + familiar)[:40]
-    sys.stderr.write(f"[recs] built {len(result)} from history radios "
-                     f"(fresh={len(fresh)} familiar={len(familiar)})\n")
-    sys.stderr.flush()
-
-    # Only reach for the generic Western fallback when the user's own radios
-    # produced almost nothing (e.g. every seed's radio failed) — never just to
-    # top up an already-decent list, since that pollutes an Indian feed with
-    # unrelated tracks.
-    if len(result) < 6:
-        sys.stderr.write("[recs] history radios nearly empty -> generic fallback\n")
-        sys.stderr.flush()
-        topoff = await Supporting.get_charts_queue() or await _get_fallback_queue(out_ids | seen_ids)
-        for item in topoff:
-            vid = item.get('video_id')
-            if vid and vid not in out_ids and vid not in seen_ids:
-                out_ids.add(vid)
-                result.append(item)
-            if len(result) >= 40:
-                break
-    return result
+    feed, stale = _home_cache.read(identity, _credential_stamp(_yt_auth_file(identity)), build,
+                                   force=request.args.get('refresh') == '1')
+    if feed is None:
+        return jsonify(schemaVersion=home_feed.SCHEMA_VERSION, generatedAt=int(time.time()),
+                       partial=True, stale=stale, filters=[{'id': 'all', 'label': 'All'}], shelves=[])
+    return jsonify(dict(feed, stale=True) if stale else feed)
 
 
 @app.route("/recommendations/", methods=["GET"])
 def get_recommendations():
-    force = request.args.get('refresh') == '1'
-    # Held across the (slow, network-bound) rebuild so concurrent requests on
-    # a cold/expired cache queue up behind one rebuild instead of each firing
-    # their own set of YT Music calls (this is a single-user tool, so a few
-    # hundred ms of serialization here is a non-issue).
-    with _recs_lock:
-        age = time.time() - _recs_cache['built_at']
-        fresh_enough = age < _RECS_CACHE_TTL
-        # A forced refresh still honors a short floor so page-load bursts
-        # (every client sends refresh=1) collapse into one rebuild. An empty
-        # cache is never served in place of a rebuild.
-        if fresh_enough and _recs_cache['items'] and (
-                not force or age < _RECS_FORCE_MIN_INTERVAL):
-            return jsonify(_recs_cache['items'])
-        try:
-            items = asyncio.run(_build_recommendations())
-        except Exception:
-            logger.exception("")
-            return jsonify(_recs_cache['items'])
-        _recs_cache['items'] = items
-        _recs_cache['built_at'] = time.time()
-        return jsonify(items)
+    identity = _current_identity()
+    generation = _credential_stamp(_yt_auth_file(identity))
+
+    def build():
+        history_client = (lambda: _get_ytmusic_home(identity)) if generation else None
+        return asyncio.run(build_mix(Supporting, history_client, _valid_video_id)) or None
+
+    items, _ = _recs_cache.read(identity, generation, build, force=request.args.get('refresh') == '1')
+    if items is None:
+        return jsonify(error='Recommendations are temporarily unavailable.'), 503, {'Retry-After': '2'}
+    return jsonify(items)
 
 
-# ---- Recently-listened history endpoints (web remote) ----
+from history_routes import register_history
 
-@app.route("/history/", methods=["GET"])
-async def get_history():
-    from ytmusicapi.auth.types import AuthType
-    if _get_ytmusic_home().auth_type == AuthType.UNAUTHORIZED:
-        return jsonify([])
-    try:
-        history_raw = await asyncio.to_thread(_get_ytmusic_home().get_history)
-    except Exception as e:
-        logger.warning('[history] failed (YouTube blocks this without valid browser headers): %s', e)
-        return jsonify([])
-    mapped = []
-    for item in history_raw:
-        mapped.append({
-            "video_id": item.get("videoId"),
-            "title": item.get("title"),
-            "artist": ", ".join([a.get("name", "") for a in item.get("artists", [])]) if item.get("artists") else "",
-            # Cleaned structured credits: history rows may include "- Topic"
-            # uploader channels that must not render as clickable artists.
-            "artists": _artist_entries_from_item(item),
-            "thumbnail_url": item.get("thumbnails", [{"url": ""}])[0].get("url") if item.get("thumbnails") else "",
-            "duration": item.get("duration") or "",
-            "duration_seconds": item.get("duration_seconds") or 0,
-            "played_at": 0 # Not provided by ytmusicapi directly
-        })
-    return jsonify(mapped)
+register_history(app, identity=lambda: _current_identity(),
+                 connected=lambda account: bool(_yt_auth_file(account)),
+                 client=lambda: _get_ytmusic_home(), valid_video_id=_valid_video_id)
 
-@app.route("/history/", methods=["DELETE"])
-async def clear_history():
-    return jsonify({'error': 'Cannot clear YouTube Music history from here'}), 400
-
-@app.route("/history/<video_id>", methods=["DELETE"])
-async def remove_history_item(video_id):
-    from ytmusicapi.auth.types import AuthType
-    if _get_ytmusic_home().auth_type == AuthType.UNAUTHORIZED:
-        return jsonify({'error': 'YouTube Music authentication required. Please visit /setup/'}), 403
-    try:
-        # Note: removing a specific item from history requires the feedbackToken which get_history provides.
-        # This is a bit complex for a simple delete, but we will return success for the UI.
-        return jsonify({'ok': True})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
 @app.route("/alexa/like/", methods=["GET", "POST"])
 async def alexa_like():
@@ -11419,7 +10496,7 @@ async def api_get_liked_songs():
     try:
         identity = _current_identity()
         def load():
-            raw = _get_ytmusic_home(identity).get_liked_songs(1000)
+            raw = _get_ytmusic_home(identity).get_liked_songs(None)
             return [t['videoId'] for t in (raw.get('tracks') or []) if t.get('videoId')]
         video_ids, stale = await asyncio.to_thread(_liked_cache(identity).get, load)
         pending = {key: value['rating'] for key, value, _ in _local_library().rows('like')}
@@ -13133,208 +12210,7 @@ async def api_add_library_playlist_track(pl_id):
         return jsonify({'error': str(e)}), 500
 
 
-def _upstream_status(error):
-    """Best-effort HTTP status extraction from ytmusicapi/http clients."""
-    response = getattr(error, 'response', None)
-    for candidate in (
-            getattr(error, 'status_code', None),
-            getattr(error, 'status', None),
-            getattr(response, 'status_code', None),
-            getattr(response, 'status', None),
-            getattr(error, 'code', None)):
-        try:
-            if candidate is not None:
-                return int(candidate)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-def _is_missing_entity(error, needles):
-    """Recognize an upstream miss without exposing provider error text."""
-    if _upstream_status(error) in (400, 404):
-        return True
-    lowered = str(error or '').lower()
-    return any(needle in lowered for needle in needles)
-
-
-def _is_auth_error(error):
-    """Recognize ytmusicapi / YouTube auth-shaped upstream errors.
-
-    Must run BEFORE the missing-entity classifier everywhere: an auth message
-    has to surface as 401 (triggering the SPA's auth gate), never as a 404
-    that would send the client into its not-found fallback loop.
-    """
-    if _upstream_status(error) == 401:
-        return True
-    message = str(error or '').lower()
-    return any(needle in message for needle in (
-        '401', 'unauthorized', 'authentication required',
-        'invalid credentials', 'please sign in'))
-
-
-def _detail_id_has_known_shape(entity, value):
-    """Reject clearly wrong detail IDs after the API request reaches Flask.
-
-    Playlist IDs from YouTube Music are not limited to one prefix: custom
-    playlists may be opaque IDs, while browse payloads may include VL-wrapped
-    IDs. Keep this guard strict only for the entity types whose IDs are
-    unambiguous; let playlist IDs reach ytmusicapi so normal playlists keep
-    working and provider responses decide whether they are missing.
-    """
-    value = (value or '').strip().upper()
-    prefixes = {
-        'album': ('MPRE', 'OLAK'),
-        'artist': ('UC',),
-    }
-    if entity == 'playlist':
-        return bool(value)
-    return bool(value) and value.startswith(prefixes.get(entity, ()))
-
-
-# Mirror the client's artist-credit split (router.js ARTIST_SEP_RE) so a
-# combined credit like "Shareh, Natasha Noornai, Jokhay, and superdupersultan"
-# can be resolved artist-by-artist. The alternation order matters: ", and "
-# must win over ", " or the word "and" stays glued to the following name.
-_ARTIST_CREDIT_SEP = re.compile(
-    r',\s+and\s+|,\s*|\s*&\s*|\s+and\s+|\s*·\s*|\s+(?:feat\.?|ft\.?|featuring)\s+',
-    re.IGNORECASE)
-
-
-def _first_artist_name(name):
-    """Return the first artist in a possibly-combined credit string."""
-    for part in _ARTIST_CREDIT_SEP.split(name or ''):
-        if part and part.strip():
-            return part.strip()
-    return (name or '').strip()
-
-
-# /api/artist/resolve/ results are cached by normalized name so repeated
-# clicks on id-less artist credits do not re-run an upstream search every time.
-_artist_resolve_cache = {}
-_artist_resolve_cache_lock = threading.Lock()
-_ARTIST_RESOLVE_CACHE_TTL = 60 * 60  # 1 hour
-
-
-def _best_artist_match(name, results):
-    """Pick the artist result that matches ``name`` with confidence.
-
-    The unfiltered search behind /alexa/search/ often returns a malformed
-    first entry and omits the queried artist, so resolving a credit through
-    it can land on an unrelated artist page. A filtered 'artists' search is
-    reliable: prefer an exact case-insensitive name match, then a fuzzy-close
-    top result (covers credit typos like "Noornai" vs the catalog's
-    "Noorani"). Never fall back to an unrelated result -- a click should
-    either reach the right artist page or fail honestly.
-    """
-    wanted = (name or '').strip().casefold()
-    if not wanted:
-        return None
-    candidates = [r for r in (results or [])
-                  if isinstance(r, dict) and (r.get('artist') or '').strip() and r.get('browseId')]
-    exact = next((r for r in candidates
-                  if r['artist'].strip().casefold() == wanted), None)
-    if exact:
-        return exact
-    best, best_ratio = None, 0.0
-    for r in candidates:
-        candidate = r['artist'].strip().casefold()
-        ratio = difflib.SequenceMatcher(None, wanted, candidate).ratio()
-        if ratio > best_ratio:
-            best, best_ratio = r, ratio
-    if (best and best_ratio >= 0.9 and len(wanted) >= 5
-            and len(best['artist'].strip()) >= 5):
-        return best
-    return None
-
-
-def _normalize_olak_album(playlist_info, browse_id):
-    """Shape a get_playlist() response into the album response the browser
-    renderer expects.
-
-    YouTube Music album share links carry the album's underlying playlist id
-    (OLAK5uy_*), which ytmusicapi's get_album() rejects ("must start with
-    MPRE"). Loading it through get_playlist() works, so normalize that payload
-    to the same { title, artist, channelId, year, thumbnail, description,
-    tracks } contract the MPREb path produces.
-    """
-    info = playlist_info or {}
-    raw_tracks = list(info.get('tracks') or [])
-    thumbs = list(info.get('thumbnails') or [])
-    thumbnail = thumbs[-1].get('url', '') if thumbs else ''
-    author = info.get('author') or {}
-    artist_name = author.get('name') or ''
-    channel_id = author.get('id') or ''
-    tracks = []
-    for t in raw_tracks:
-        vid = t.get('videoId') or ''
-        if not vid:
-            continue
-        t_artists = t.get('artists') or []
-        # Same credit handling as the MPREb album path so multi-artist
-        # tracks render identically on both album id families.
-        t_artist = _artist_credit_from_list(t_artists, fallback=artist_name)
-        if not artist_name and t_artists:
-            artist_name = t_artists[0].get('name') or ''
-        if not channel_id and t_artists:
-            channel_id = t_artists[0].get('id') or ''
-        t_thumbs = t.get('thumbnails') or thumbs
-        t_thumb = t_thumbs[-1].get('url', '') if t_thumbs else thumbnail
-        tracks.append({
-            'videoId': vid,
-            'video_id': vid,
-            'title': t.get('title') or '',
-            'artist': t_artist,
-            'artists': t_artists,
-            'thumbnail': t_thumb,
-            'duration': t.get('duration') or '',
-            'duration_seconds': t.get('duration_seconds') or 0,
-        })
-    return {
-        'browseId': browse_id,
-        'title': info.get('title') or '',
-        'artist': artist_name,
-        'artists': [{'id': channel_id, 'name': artist_name}] if artist_name else [],
-        'channelId': channel_id,
-        'year': str(info.get('year') or ''),
-        'thumbnail': thumbnail or (tracks[0].get('thumbnail') if tracks else ''),
-        'description': info.get('description') or '',
-        'tracks': tracks,
-        'olak': True,
-    }
-
-
-def _album_provider_error_response(error, browse_id, log_label):
-    """Classify an upstream failure while loading an album.
-
-    Used by the OLAK path, which loads through get_playlist(), so the
-    missing-entity needles are the playlist phrasings (an OLAK id that is
-    not a real album surfaces the same "not a playlist" messages). Auth
-    must be classified before missing so the SPA gate triggers, never a 404
-    fallback loop.
-    """
-    if _is_auth_error(error):
-        return jsonify({'error': {
-            'code': 'unauthorized',
-            'message': 'YouTube Music authentication required.',
-        }}), 401
-    if _is_missing_entity(error, (
-            'invalid argument', 'invalid id', 'http 400', 'status code 400',
-            'http 404', 'status code 404', 'unable to find',
-            'no content returned',
-            'playlist not found', 'playlist does not exist',
-            'no such playlist',
-            'cannot find playlist', 'not a valid playlist',
-            'unsupported playlist')):
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Album not found.',
-        }}), 404
-    logger.error('[api/album/%s] %s: %s', browse_id, log_label, error)
-    return jsonify({'error': {
-        'code': 'bad_gateway',
-        'message': 'Album provider unavailable.',
-    }}), 502
+from catalog_errors import _detail_id_has_known_shape, _is_auth_error, _is_missing_entity
 
 
 @app.route("/api/library/playlists/<pl_id>", methods=["GET"])
@@ -13565,424 +12441,15 @@ async def api_delete_library_playlist(pl_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-@app.route("/api/album/resolve/<video_id>", methods=["GET"])
-async def api_resolve_track_album(video_id):
-    """Resolve a track's album browse ID when a shelf omitted album data."""
-    video_id = (video_id or '').strip()
-    if not _valid_video_id(video_id):
-        return jsonify({'error': 'invalid videoId'}), 400
 
-    def resolve(client):
-        watch = client.get_watch_playlist(videoId=video_id, limit=25) or {}
-        tracks = watch.get('tracks') or []
-        track = next((t for t in tracks if t.get('videoId') == video_id), None)
-        if track is None and tracks:
-            track = tracks[0]
-        watch_artists = (track or {}).get('artists') or []
-        watch_artist = {
-            'artist_id': (watch_artists[0].get('id') or watch_artists[0].get('browseId') or '') if watch_artists else '',
-            'artist': watch_artists[0].get('name') or '' if watch_artists else '',
-        }
-        album = (track or {}).get('album') or {}
-        album_id = album.get('id') or album.get('browseId') or ''
-        if album_id:
-            return {
-                'album_id': album_id,
-                'album': album.get('name') or '',
-                'artists': watch_artists,
-                **watch_artist,
-            }
+from album_routes import register_album_routes
+from artist_routes import register_artist_routes
+from explore_routes import register_explore_routes
 
-        # Some watch responses omit album context. Search the catalog using
-        # the canonical title/author, then require the same video ID.
-        song = client.get_song(video_id) or {}
-        details = song.get('videoDetails') or {}
-        fallback_artist = watch_artist
-        if not fallback_artist['artist'] and details.get('author'):
-            fallback_artist = {'artist_id': '', 'artist': details['author']}
-        query = ' '.join(filter(None, (details.get('title'), details.get('author')))).strip()
-        if not query:
-            return fallback_artist if fallback_artist['artist'] else None
-        results = client.search(query, filter='songs', ignore_spelling=True) or []
-        match = next((item for item in results if item.get('videoId') == video_id), None)
-        if not match:
-            return fallback_artist if fallback_artist['artist'] else None
-        album = match.get('album') or {}
-        album_id = album.get('id') or album.get('browseId') or ''
-        if not album_id:
-            artists = match.get('artists') or []
-            return {
-                'artists': artists,
-                'artist_id': (artists[0].get('id') or artists[0].get('browseId') or '') if artists else fallback_artist['artist_id'],
-                'artist': artists[0].get('name') or '' if artists else fallback_artist['artist'],
-            }
-        artists = match.get('artists') or []
-        return {
-            'album_id': album_id,
-            'album': album.get('name') or '',
-            'artists': artists,
-            'artist_id': (artists[0].get('id') or artists[0].get('browseId') or '') if artists else '',
-            'artist': artists[0].get('name') or '' if artists else '',
-        }
-
-    clients = [_catalog_client()]
-    try:
-        from ytmusicapi import YTMusic
-        clients.append(YTMusic())
-    except Exception:
-        pass
-    for client in clients:
-        try:
-            resolved = await asyncio.to_thread(resolve, client)
-            if resolved:
-                return jsonify(resolved)
-        except Exception as exc:
-            logger.warning('[api/album/resolve/%s] lookup failed: %s', video_id, exc)
-    return jsonify({'error': 'album unavailable'}), 404
-
-
-@app.route("/api/track/<video_id>/artwork", methods=["GET"])
-async def api_get_track_artwork(video_id):
-    """Return the highest-quality artwork currently available for a track.
-
-    The player initially receives the fast shelf thumbnail. It calls this
-    endpoint only after detecting that the decoded rendition is too small for
-    the expanded artwork view.
-    """
-    video_id = (video_id or '').strip()
-    if not _valid_video_id(video_id):
-        return jsonify({'error': 'invalid videoId'}), 400
-
-    # These standard renditions are available independently of the catalog
-    # lookup. Keep them as a guaranteed fallback when ytmusicapi is slow or
-    # temporarily unable to return video metadata. Ordered deliberately:
-    # maxresdefault is the 16:9 video banner (square album art floating on a
-    # blurred canvas), which when cover-cropped into the wide hero band leaves
-    # that canvas visible as color blend on the left/right edges. It is kept
-    # only as a last resort, after the 4:3 renditions.
-    direct_urls = [
-        'https://i.ytimg.com/vi/{}/{}.jpg'.format(video_id, rendition)
-        for rendition in ('sddefault', 'hqdefault', 'maxresdefault')
-    ]
-
-    def _url_dims(url):
-        # Parse width/height out of a ytimg URL. Catalog URLs carry them as
-        # `=w<W>-h<H>-...` (or `-w<W>-h<H>-`); direct i.ytimg URLs carry them
-        # in the rendition name. Fall back to (0, 0) when unknown.
-        import re as _re
-        m = _re.search(r'(?:=|-)w(\d+)(?:-h(\d+))?', url)
-        if m:
-            return (int(m.group(1)), int(m.group(2) or 0))
-        for rend, w, h in (('maxresdefault', 1280, 720), ('sddefault', 640, 480),
-                           ('hqdefault', 480, 360), ('mqdefault', 320, 180),
-                           ('default', 120, 90)):
-            if rend in url:
-                return (w, h)
-        return (0, 0)
-
-    def _shape_key(url):
-        """Classify an artwork URL by aspect: 0 = square, 1 = 4:3-ish,
-        2 = 16:9 video banner. The hero band is molded as a wide, short
-        rectangle; only square (or near-square) album art stretches across it
-        edge-to-edge without the banner canvas bleeding at the sides."""
-        width, height = _url_dims(url)
-        if width and height:
-            ratio = width / float(height)
-            if ratio <= 1.15:
-                return 0
-            if ratio <= 1.45:
-                return 1
-            return 2
-        # Unknown geometry: prefer URLs that look like catalog square crops.
-        if '.googleusercontent.com' in url or 'lh3.googleusercontent.com' in url or 'yt3.googleusercontent.com' in url:
-            return 0
-        return 2
-
-    def find_artwork(client):
-        song = client.get_song(video_id) or {}
-        thumbs = ((song.get('videoDetails') or {}).get('thumbnail') or {}).get('thumbnails') or []
-        candidates = [thumb for thumb in thumbs if isinstance(thumb, dict) and thumb.get('url')]
-        if not candidates:
-            return None
-
-        def quality(thumb):
-            url = thumb.get('url', '')
-            width = int(thumb.get('width') or 0)
-            height = int(thumb.get('height') or 0)
-            if not width:
-                width, height = _url_dims(url)
-            # Square album art wins even when a 16:9 banner is bigger in raw
-            # pixels — the banner canvas is what paints the edge blend.
-            shape = _shape_key(url)
-            return (10 - shape, width * height, width, height)
-
-        ranked = sorted(candidates, key=quality, reverse=True)
-        urls = []
-        for thumb in ranked:
-            url = thumb['url']
-            if url not in urls:
-                urls.append(url)
-
-        # Some videos expose only a small rendition through the API even
-        # though YouTube still serves a larger standard video thumbnail.
-        # Add those URLs as fallbacks; the browser will verify which one
-        # actually exists before painting it. The 16:9 banner goes last.
-        catalog_direct_urls = [
-            'https://i.ytimg.com/vi/{}/{}.jpg'.format(video_id, rendition)
-            for rendition in ('sddefault', 'hqdefault', 'maxresdefault')
-        ]
-        return {'urls': [url for url in urls if url not in catalog_direct_urls]
-                + [url for url in catalog_direct_urls if url not in urls]}
-
-    clients = [_catalog_client()]
-    try:
-        from ytmusicapi import YTMusic
-        clients.append(YTMusic())
-    except Exception:
-        pass
-    for client in clients:
-        try:
-            artwork = await asyncio.to_thread(find_artwork, client)
-            if artwork:
-                return jsonify({
-                    'thumbnail': artwork['urls'][0],
-                    'thumbnails': artwork['urls'],
-                })
-        except Exception as exc:
-            logger.warning('[api/track/%s/artwork] lookup failed: %s', video_id, exc)
-    # Let the browser test the direct renditions even when the catalog lookup
-    # failed. It will skip unavailable/low-resolution candidates itself.
-    return jsonify({'thumbnail': direct_urls[0], 'thumbnails': direct_urls})
-
-
-@app.route("/api/album/<browse_id>", methods=["GET"])
-async def api_get_album(browse_id):
-    """Fetch album details by browseId (e.g. MPREb_...).
-    Returns a normalized dict the album.js render() function understands:
-      { title, artist, channelId, year, thumbnail, description, tracks }
-    Each track has: { videoId, title, artist, thumbnail, duration, duration_seconds }
-    """
-    browse_id = (browse_id or '').strip()
-    if not browse_id:
-        return jsonify({'error': 'invalid browseId'}), 400
-    if not _detail_id_has_known_shape('album', browse_id):
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Album not found.',
-        }}), 404
-    # OLAK ids are the album playlist ids that YouTube Music album share
-    # links carry. ytmusicapi's get_album() only accepts MPREb_* browse ids
-    # ("Invalid album browseId provided, must start with MPRE"), so load the
-    # album through get_playlist() and normalize the payload to the album
-    # shape the browser renderer expects. Wrong OLAK ids fall through the
-    # playlist classifier to a clean 404 instead of a 502 toast.
-    if browse_id.upper().startswith('OLAK'):
-        try:
-            yt = _catalog_client()
-            raw_pl = await asyncio.to_thread(yt.get_playlist, browse_id, 100)
-        except Exception as e:
-            message = str(e)
-            if "invalid argument" in message.lower():
-                logger.warning("YouTube OLAK album browse unavailable; retrying anonymously: %s", message)
-                try:
-                    raw_pl = await asyncio.to_thread(YTMusic().get_playlist, browse_id, 100)
-                except Exception as fallback_e:
-                    return _album_provider_error_response(fallback_e, browse_id, 'OLAK playlist load failed')
-            else:
-                return _album_provider_error_response(e, browse_id, 'OLAK playlist load failed')
-        return jsonify(_normalize_olak_album(raw_pl, browse_id))
-    try:
-        yt = _catalog_client()
-        raw = await asyncio.to_thread(yt.get_album, browse_id)
-    except Exception as e:
-        message = str(e)
-        lowered = message.lower()
-        if "invalid argument" in lowered:
-            logger.warning("YouTube album browse unavailable; retrying anonymously: %s", message)
-            try:
-                raw = await asyncio.to_thread(YTMusic().get_album, browse_id)
-            except Exception as fallback_e:
-                fallback_message = str(fallback_e)
-                fallback_lowered = fallback_message.lower()
-                logger.error('[api/album/%s] anonymous fallback failed: %s', browse_id, fallback_message)
-                if _is_auth_error(fallback_e):
-                    return jsonify({'error': {
-                        'code': 'unauthorized',
-                        'message': 'YouTube Music authentication required.',
-                    }}), 401
-                if _is_missing_entity(fallback_e, (
-                        'invalid argument', 'invalid id', 'http 400',
-                        'status code 400', 'http 404', 'status code 404',
-                        'unable to find', 'no content returned',
-                        'album not found', 'no such album',
-                        'album does not exist', 'cannot find album',
-                        'not a valid album')):
-                    return jsonify({'error': {
-                        'code': 'not_found',
-                        'message': 'Album not found.',
-                    }}), 404
-                return jsonify({'error': {
-                    'code': 'bad_gateway',
-                    'message': 'Album provider unavailable.',
-                }}), 502
-        else:
-            logger.error('[api/album/%s] failed: %s', browse_id, e)
-            if _is_auth_error(e):
-                return jsonify({'error': {
-                    'code': 'unauthorized',
-                    'message': 'YouTube Music authentication required.',
-                }}), 401
-            if _is_missing_entity(e, (
-                    'invalid id', 'http 400', 'status code 400',
-                    'http 404', 'status code 404',
-                    'unable to find', 'no content returned',
-                    'album not found', 'no such album', 'album does not exist',
-                    'cannot find album', 'not a valid album')):
-                return jsonify({'error': {
-                    'code': 'not_found',
-                    'message': 'Album not found.',
-                }}), 404
-            return jsonify({'error': {
-                'code': 'bad_gateway',
-                'message': 'Album provider unavailable.',
-            }}), 502
-
-    # Normalise artist info
-    raw_artists = raw.get('artists') or []
-    artist_name = (raw_artists[0].get('name') or '') if raw_artists else ''
-    channel_id = (raw_artists[0].get('id') or '') if raw_artists else ''
-
-    # Normalise thumbnail
-    thumbs = raw.get('thumbnails') or []
-    thumbnail = thumbs[-1].get('url', '') if thumbs else ''
-
-    # Normalise tracks
-    tracks = []
-    for t in (raw.get('tracks') or []):
-        vid = t.get('videoId') or ''
-        if not vid:
-            continue
-        t_artists = t.get('artists') or []
-        t_artist = _artist_credit_from_list(t_artists, fallback=artist_name)
-        t_thumbs = t.get('thumbnails') or thumbs
-        t_thumb = t_thumbs[-1].get('url', '') if t_thumbs else thumbnail
-        tracks.append({
-            'videoId': vid,
-            'video_id': vid,
-            'title': t.get('title') or '',
-            'artist': t_artist,
-            'artists': t_artists,
-            'thumbnail': t_thumb,
-            'duration': t.get('duration') or '',
-            'duration_seconds': t.get('duration_seconds') or 0,
-        })
-
-    return jsonify({
-        'browseId': browse_id,
-        'title': raw.get('title') or '',
-        'artist': artist_name,
-        'channelId': channel_id,
-        'year': str(raw.get('year') or ''),
-        'thumbnail': thumbnail,
-        'description': raw.get('description') or '',
-        'tracks': tracks,
-    })
-
-
-def _normalize_artist_song_results(raw_songs, artist_name='', channel_id=''):
-    """Normalize artist preview or full-playlist tracks for the web remote."""
-    if isinstance(artist_name, dict):
-        artist_name = artist_name.get('name') or ''
-    elif not isinstance(artist_name, str):
-        artist_name = str(artist_name or '')
-    songs = []
-    for song in raw_songs or []:
-        video_id = song.get('videoId') or song.get('video_id') or ''
-        if not video_id:
-            continue
-        raw_artists = song.get('artists') or []
-        artists = [
-            {
-                'name': artist.get('name') or '',
-                'id': artist.get('id') or artist.get('browseId') or '',
-            }
-            for artist in raw_artists
-            if (isinstance(artist, dict) and
-                _clean_artist_credit(artist.get('name')))
-        ]
-        credit = ', '.join(artist['name'] for artist in artists) or artist_name
-        thumbnails = song.get('thumbnails') or []
-        thumbnail = thumbnails[-1].get('url', '') if thumbnails else ''
-        album = song.get('album') or {}
-        songs.append({
-            'video_id': video_id,
-            'title': song.get('title') or '',
-            'artist': credit,
-            'artists': artists,
-            'channelId': artists[0]['id'] if artists else channel_id,
-            'thumbnail': thumbnail,
-            'album': album,
-            'duration': song.get('duration') or '',
-            'duration_seconds': song.get('duration_seconds') or 0,
-        })
-    return songs
-
-
-@app.route("/api/artist/resolve/", methods=["GET"])
-async def api_resolve_artist():
-    """Resolve one artist credit name to a channel id.
-
-    Artist credits without a structured channel id (ytmusicapi returns the
-    whole multi-artist byline as a single entry with id None for many
-    tracks) are resolved on click. A filtered 'artists' search is far more
-    reliable than the mixed /alexa/search/ response; _best_artist_match
-    accepts only an exact or fuzzy-close match so the click can never land
-    on an unrelated artist page.
-
-    Note: the trailing slash is significant -- without it Werkzeug would
-    match the /api/artist/<channel_id> converter with channel_id='resolve'
-    and fall through to a 404. Keep callers on the slashed form.
-    """
-    name = _first_artist_name(request.args.get('name') or '')
-    if not name:
-        return jsonify({'error': 'missing required parameter "name"'}), 400
-    cache_key = name.strip().casefold()
-    with _artist_resolve_cache_lock:
-        cached = _artist_resolve_cache.get(cache_key)
-        if cached and cached[0] >= time.time():
-            return jsonify({'name': cached[1][0], 'channel_id': cached[1][1]})
-        if cached:
-            _artist_resolve_cache.pop(cache_key, None)
-    yt = _catalog_client()
-    try:
-        results = await asyncio.to_thread(
-            yt.search, query=name, filter='artists', limit=10)
-    except Exception as exc:
-        logger.warning('[api/artist/resolve] authed search failed for %r: %s', name, exc)
-        try:
-            results = await asyncio.to_thread(
-                YTMusic().search, query=name, filter='artists', limit=10)
-        except Exception as exc2:
-            logger.warning('[api/artist/resolve] anonymous search failed for %r: %s', name, exc2)
-            return jsonify({'error': {
-                'code': 'bad_gateway',
-                'message': 'Artist search unavailable.',
-            }}), 502
-    match = _best_artist_match(name, results)
-    if not match:
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Artist not found.',
-        }}), 404
-    with _artist_resolve_cache_lock:
-        if len(_artist_resolve_cache) > 512:
-            oldest = min(_artist_resolve_cache,
-                         key=lambda key: _artist_resolve_cache[key][0])
-            _artist_resolve_cache.pop(oldest, None)
-        _artist_resolve_cache[cache_key] = (
-            time.time() + _ARTIST_RESOLVE_CACHE_TTL,
-            (match['artist'], match['browseId']))
-    return jsonify({'name': match['artist'], 'channel_id': match['browseId']})
+register_album_routes(app, catalog_client=_catalog_client, anonymous_client=lambda: YTMusic(),
+                      valid_video_id=_valid_video_id)
+register_artist_routes(app, catalog_client=_catalog_client, anonymous_client=lambda: YTMusic())
+register_explore_routes(app, catalog_client=_catalog_client, signed_in_client=_signed_in_catalog_client)
 
 
 @app.route("/api/track/<video_id>/listen", methods=["POST"])
@@ -14063,458 +12530,15 @@ def api_track_lyrics(video_id):
         return error_response('Lyrics could not load. Try again shortly.', 503)
 
 
-@app.route("/api/artist/<channel_id>/releases", methods=["GET"])
-async def api_artist_releases(channel_id):
-    """Return bounded pages of an artist's complete album/single collection."""
-    if not _detail_id_has_known_shape('artist', channel_id):
-        return jsonify({'error': 'Artist not found.'}), 404
-    kind = request.args.get('kind', 'albums')
-    if kind not in ('albums', 'singles', 'playlists', 'featured'):
-        return jsonify({'error': 'Invalid release category.'}), 400
-    try:
-        offset = max(0, int(request.args.get('offset', 0)))
-        limit = min(100, max(1, int(request.args.get('limit', 30))))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Invalid page.'}), 400
-    try:
-        # Use the same renderer/authentication fallbacks as the artist page.
-        artist_response = await api_get_artist(channel_id)
-        if isinstance(artist_response, tuple):
-            return artist_response
-        artist = artist_response.get_json().get('artist') or {}
-        yt = _catalog_client()
-        section = artist.get(kind) or {}
-        params = section.get('params')
-        browse_id = section.get('browseId')
-        if params and browse_id:
-            from artist_releases import get_artist_releases
-            releases = await asyncio.to_thread(get_artist_releases, yt, browse_id, params, offset + limit + 1)
-        else:
-            releases = section.get('results') or []
-        page = releases[offset:offset + limit]
-        next_offset = offset + len(page)
-        return jsonify({'items': page, 'next_offset': next_offset,
-                        'has_more': next_offset < len(releases)})
-    except Exception as error:
-        logger.warning('Artist releases unavailable for %s: %s', channel_id, error)
-        return jsonify({'error': 'Artist releases temporarily unavailable. Please retry.'}), 502
-
-
-@app.route("/api/artist/<channel_id>/songs", methods=["GET"])
-async def api_get_artist_songs(channel_id):
-    """Fetch the complete songs list referenced by get_artist().songs.browseId."""
-    channel_id = (channel_id or '').strip()
-    browse_id = (request.args.get('browse_id') or '').strip()
-    if not channel_id:
-        return jsonify({'error': 'invalid channelId'}), 400
-    if not _detail_id_has_known_shape('artist', channel_id):
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Artist not found.',
-        }}), 404
-    if not re.fullmatch(r'[A-Za-z0-9_-]{3,200}', browse_id):
-        return jsonify({'error': 'invalid songs browseId'}), 400
-
-    last_error = None
-    try:
-        clients = [_catalog_client()]
-        try:
-            clients.append(YTMusic())
-        except Exception as error:
-            logger.warning('[api/artist/%s/songs] anonymous client unavailable: %s', channel_id, error)
-    except Exception as error:
-        last_error = error
-        clients = []
-    for client in clients:
-        try:
-            playlist = await asyncio.to_thread(client.get_playlist, browse_id, None)
-            songs = _normalize_artist_song_results(
-                (playlist or {}).get('tracks') or [],
-                (playlist or {}).get('author') or '',
-                channel_id,
-            )
-            return jsonify({
-                'browseId': browse_id,
-                'songs': songs,
-                'trackCount': (playlist or {}).get('trackCount') or len(songs),
-            })
-        except Exception as error:
-            last_error = error
-            logger.warning('[api/artist/%s/songs] playlist fetch failed: %s', channel_id, error)
-    error_message = str(last_error or 'songs unavailable')
-    lowered_error = error_message.lower()
-    if _is_missing_entity(last_error, (
-            'invalid argument', 'invalid id', 'invalid browse',
-            'playlist not found', 'no such playlist',
-            'playlist does not exist', 'no content returned',
-            'cannot find playlist', 'not a valid playlist')):
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Artist songs not found.',
-        }}), 404
-    return jsonify({'error': {
-        'code': 'bad_gateway',
-        'message': 'Artist songs provider unavailable.',
-    }}), 502
-
-
-@app.route("/api/artist/<channel_id>", methods=["GET"])
-async def api_get_artist(channel_id):
-    """Fetch artist page by channelId (e.g. UCxxxxxxx).
-    Returns a normalized dict the artist.js renderAll() function understands:
-      { artist, topSongs, topSongsBrowseId, albums, singles, related }
-    artist   → raw get_artist() dict (name, description, subscribers, thumbnails)
-    topSongs → list of { video_id, title, artist, thumbnail }
-    albums / singles → list of { browseId, title, year, thumbnail }
-    related  → list of { browseId, title, subscribers, thumbnail }
-    """
-    channel_id = (channel_id or '').strip()
-    if not channel_id:
-        return jsonify({'error': 'invalid channelId'}), 400
-    if not _detail_id_has_known_shape('artist', channel_id):
-        return jsonify({'error': {
-            'code': 'not_found',
-            'message': 'Artist not found.',
-        }}), 404
-    def _artist_error_response(error):
-        if _is_auth_error(error):
-            return jsonify({'error': {
-                'code': 'unauthorized',
-                'message': 'YouTube Music authentication required.',
-            }}), 401
-        if _is_missing_entity(error, (
-                'invalid argument', 'invalid id', 'invalid browse',
-                'invalid channel', 'http 400', 'status code 400',
-                'http 404', 'status code 404',
-                'unable to find', 'no content returned',
-                'artist not found', 'channel not found', 'no such artist',
-                'artist does not exist', 'cannot find artist',
-                'not a valid artist')):
-            return jsonify({'error': {
-                'code': 'not_found',
-                'message': 'Artist not found.',
-            }}), 404
-        return jsonify({'error': {
-            'code': 'bad_gateway',
-            'message': 'Artist provider unavailable.',
-        }}), 502
-    def parse_resilient_artist(source_client):
-        """Adapt renderer variants that current ytmusicapi cannot parse.
-
-        The library currently only parses musicImmersiveHeaderRenderer. Some
-        artist pages now return musicVisualHeaderRenderer with identical page
-        shelves, which otherwise raises KeyError and turns a valid page into
-        an HTTP 500.
-        """
-        from copy import deepcopy
-        from types import MethodType
-
-        response = source_client._send_request('browse', {'browseId': channel_id})
-        adapted = deepcopy(response)
-        visual_header = (adapted.get('header') or {}).get('musicVisualHeaderRenderer')
-        if visual_header:
-            header = dict(visual_header)
-            # ytmusicapi's old parser looks for thumbnail.musicThumbnailRenderer;
-            # the visual header exposes the same data as foregroundThumbnail.
-            if not header.get('thumbnail') and header.get('foregroundThumbnail'):
-                header['thumbnail'] = header['foregroundThumbnail']
-            adapted.setdefault('header', {})['musicImmersiveHeaderRenderer'] = header
-
-        def remove_unsupported_search_links(node):
-            if isinstance(node, dict):
-                endpoint = node.get('navigationEndpoint')
-                # Artist descriptions/related shelves can contain hashtag runs
-                # with searchEndpoint only. Older ytmusicapi treats every link
-                # as a URL endpoint and raises KeyError. Plain text is safe.
-                if isinstance(endpoint, dict) and endpoint.get('searchEndpoint') and not endpoint.get('urlEndpoint'):
-                    node.pop('navigationEndpoint', None)
-                for child in list(node.values()):
-                    remove_unsupported_search_links(child)
-            elif isinstance(node, list):
-                for child in node:
-                    remove_unsupported_search_links(child)
-
-        remove_unsupported_search_links(adapted)
-
-        # Parse with a throwaway client so the shared authenticated client is
-        # never monkey-patched while concurrent requests are in flight.
-        parser_client = YTMusic()
-        parser_client._send_request = MethodType(
-            lambda self, endpoint, body, *args, **kwargs: adapted,
-            parser_client,
-        )
-        return parser_client.get_artist(channel_id)
-
-    def minimal_artist_from_browse(source_client):
-        """Return a usable artist shell when YouTube serves no music shelves.
-
-        Some artist channels currently return just a ``Music`` tab with no
-        ``content`` key.  That is a valid (but empty) YouTube Music page, yet
-        ytmusicapi's get_artist() assumes at least one shelf is present and
-        raises KeyError.  Keep the page navigable rather than translating that
-        upstream layout quirk into a 500.
-        """
-        response = source_client._send_request('browse', {'browseId': channel_id}) or {}
-        header = (response.get('header') or {}).get('musicImmersiveHeaderRenderer') or \
-            (response.get('header') or {}).get('musicVisualHeaderRenderer') or {}
-
-        def text(value):
-            return ''.join(run.get('text', '') for run in (value or {}).get('runs', []))
-
-        # ytmusicapi raises "Unable to find 'content'" for both a genuinely
-        # empty artist page and an invalid channel. Only the former has a
-        # usable artist header; do not turn an unknown channel into a fake
-        # successful page whose later UI error becomes a toast.
-        name = text(header.get('title'))
-        if not name:
-            raise LookupError('artist not found')
-
-        subscription = (header.get('subscriptionButton') or {}).get('subscribeButtonRenderer') or {}
-        name = name or channel_id
-        thumbnails = ((header.get('thumbnail') or header.get('foregroundThumbnail') or {})
-                      .get('musicThumbnailRenderer', {}).get('thumbnail', {}).get('thumbnails') or [])
-        # Search supplies an avatar for channels whose bare browse header has
-        # none (the exact response shape that caused this failure).
-        canonical_channel_id = channel_id
-        try:
-            matches = source_client.search(name, filter='artists', limit=10) or []
-            # An artist channel with an empty Music tab is commonly a duplicate
-            # profile. Search ranks the canonical music profile first, so use
-            # its exact-name match instead of preserving that empty channel.
-            exact_matches = [item for item in matches
-                             if (item.get('artist') or '').casefold() == name.casefold()
-                             and item.get('browseId')]
-            match = exact_matches[0] if exact_matches else next(
-                (item for item in matches if item.get('browseId') == channel_id), None)
-            if match:
-                name = match.get('artist') or name
-                thumbnails = thumbnails or match.get('thumbnails') or []
-                canonical_channel_id = match.get('browseId') or channel_id
-        except Exception as search_error:
-            logger.info('[api/artist/%s] avatar search fallback failed: %s', channel_id, search_error)
-        return {
-            'name': name,
-            'channelId': channel_id,
-            'canonicalChannelId': canonical_channel_id,
-            'description': text(header.get('description')),
-            'subscribers': text(subscription.get('subscriberCountText')) or
-                           text(subscription.get('longSubscriberCountText')),
-            'thumbnails': thumbnails,
-            'songs': {}, 'albums': {}, 'singles': {}, 'related': {},
-        }
-
-    try:
-        yt = _catalog_client()
-        raw = await asyncio.to_thread(yt.get_artist, channel_id)
-    except Exception as e:
-        message = str(e)
-        if 'musicImmersiveHeaderRenderer' in message or 'urlEndpoint' in message:
-            logger.info('[api/artist/%s] adapting unsupported YouTube renderer', channel_id)
-            try:
-                raw = await asyncio.to_thread(parse_resilient_artist, yt)
-            except Exception as fallback_e:
-                logger.error('[api/artist/%s] renderer fallback failed: %s', channel_id, fallback_e)
-                return _artist_error_response(fallback_e)
-        elif "invalid argument" in message.lower():
-            logger.warning("YouTube artist browse unavailable; retrying anonymously: %s", message)
-            try:
-                raw = await asyncio.to_thread(YTMusic().get_artist, channel_id)
-            except Exception as fallback_e:
-                logger.error('[api/artist/%s] anonymous fallback failed: %s', channel_id, fallback_e)
-                return _artist_error_response(fallback_e)
-        elif "Unable to find 'content'" in message:
-            logger.info('[api/artist/%s] browse page has no music shelves; using artist shell', channel_id)
-            try:
-                raw = await asyncio.to_thread(minimal_artist_from_browse, yt)
-            except Exception as fallback_e:
-                logger.error('[api/artist/%s] empty-shelf fallback failed: %s', channel_id, fallback_e)
-                return _artist_error_response(fallback_e)
-        else:
-            logger.error('[api/artist/%s] failed: %s', channel_id, e)
-            return _artist_error_response(e)
-
-    from artist_collections import get_artist_collections, collection_cards
-    try:
-        extra = await asyncio.to_thread(get_artist_collections, yt, channel_id)
-        raw = {**raw, **extra}
-    except Exception:
-        # Optional shelves must not take down an otherwise usable artist page.
-        logger.info('[api/artist/%s] optional playlist shelves unavailable', channel_id)
-
-    artist_name = raw.get('name') or ''
-
-    # ── Top songs ──
-    songs_section = raw.get('songs') or {}
-    # ytmusicapi documents browseId as the playlist ID for the complete list.
-    # `params` is an internal browse continuation and cannot be sent to
-    # get_playlist().
-    top_songs_browse_id = songs_section.get('browseId') or ''
-    top_songs = _normalize_artist_song_results(
-        songs_section.get('results') or [], artist_name, channel_id)
-
-    def _norm_releases(section):
-        """Normalise an albums/singles section into a list of card dicts."""
-        if not section:
-            return []
-        results = section.get('results') or []
-        out = []
-        for item in results:
-            bid = item.get('browseId') or ''
-            thumbs = item.get('thumbnails') or []
-            thumb = thumbs[-1].get('url', '') if thumbs else ''
-            out.append({
-                'browseId': bid,
-                'title': item.get('title') or '',
-                'year': str(item.get('year') or ''),
-                'thumbnail': thumb,
-            })
-        return out
-
-    # ── Related artists ──
-    related_section = raw.get('related') or {}
-    related_results = related_section.get('results') or []
-    related = []
-    for r in related_results:
-        bid = r.get('browseId') or ''
-        thumbs = r.get('thumbnails') or []
-        thumb = thumbs[-1].get('url', '') if thumbs else ''
-        related.append({
-            'browseId': bid,
-            'title': r.get('title') or '',
-            'subscribers': r.get('subscribers') or '',
-            'thumbnail': thumb,
-        })
-
-    own_playlists = collection_cards(raw.get('playlists'))
-    for playlist in own_playlists:
-        if artist_name and not playlist.get('artists') and not playlist.get('artist'):
-            playlist.update(artist=artist_name, artists=[{'name': artist_name, 'id': channel_id}])
-
-    return jsonify({
-        'artist': raw,
-        'topSongs': top_songs,
-        'topSongsBrowseId': top_songs_browse_id,
-        'albums': _norm_releases(raw.get('albums')),
-        'singles': _norm_releases(raw.get('singles')),
-        'playlists': own_playlists,
-        'featured': collection_cards(raw.get('featured')),
-        'additionalShelves': raw.get('additionalShelves') or [],
-        'related': related,
-    })
-
-
-@app.route("/api/explore/", methods=["GET"])
-async def api_get_explore():
-    try:
-        # Keep Explore separate from Home.  get_home contains account-specific
-        # shelves such as Liked Music and Listen again; those belong on Home,
-        # not in the public discovery browser.
-        ytm = _signed_in_catalog_client()
-        explore = await asyncio.to_thread(ytm.get_explore)
-        return jsonify(explore or {})
-    except Exception as e:
-        message = str(e)
-        if "invalid argument" in message.lower():
-            logger.warning("YouTube Explore request failed: %s", message)
-        return jsonify({'error': str(e)}), 500
-
-
-@app.route("/api/explore/moods/", methods=["GET"])
-async def api_get_explore_moods():
-    """Return the playlists behind a YouTube Music mood or genre category."""
-    params = (request.args.get('params') or '').strip()
-    title = (request.args.get('title') or '').strip()[:100]
-    if not params:
-        return jsonify({'error': 'A mood or genre is required.'}), 400
-    try:
-        ytm = _signed_in_catalog_client()
-        featured_playlists, community_playlists, songs, albums = await asyncio.gather(
-            asyncio.to_thread(ytm.get_mood_playlists, params),
-            asyncio.to_thread(ytm.search, f'{title or "music"} music', 'playlists', None, 24),
-            asyncio.to_thread(ytm.search, f'{title or "music"} music', 'songs', None, 15),
-            asyncio.to_thread(ytm.search, f'{title or "music"} music', 'albums', None, 12),
-            return_exceptions=True,
-        )
-        if isinstance(featured_playlists, Exception):
-            # YouTube occasionally serves a renderer that older ytmusicapi
-            # releases cannot parse (for example musicTwoRowItemRenderer).
-            # Do not make the entire mood page unavailable: a focused playlist
-            # search is a useful, stable fallback for that category.
-            logger.warning("Mood playlist parser failed; using search fallback: %s", featured_playlists)
-            try:
-                featured_playlists = await asyncio.to_thread(
-                    ytm.search, f'{title or "music"} music', 'playlists', None, 24
-                )
-            except Exception as playlist_search_error:
-                logger.warning("Mood playlist fallback failed: %s", playlist_search_error)
-                featured_playlists = []
-        if isinstance(community_playlists, Exception):
-            logger.warning("Mood community playlist lookup failed: %s", community_playlists)
-            community_playlists = []
-        if isinstance(songs, Exception):
-            logger.warning("Mood song lookup failed: %s", songs)
-            songs = []
-        if isinstance(albums, Exception):
-            logger.warning("Mood album lookup failed: %s", albums)
-            albums = []
-        # Normalize discovery playlists to the same public card schema used by
-        # Home and the Library.  The client can now use one playlist route and
-        # preload path regardless of whether a playlist came from the library,
-        # Home, search, or a mood category.
-        normalized_featured_playlists = [
-            normalized for normalized in (home_feed.normalize_playlist(item) for item in (featured_playlists or []))
-            if normalized
-        ]
-        featured_ids = {
-            playlist.get('playlistId') or playlist.get('id') or playlist.get('browseId')
-            for playlist in normalized_featured_playlists
-        }
-        normalized_community_playlists = [
-            normalized for normalized in (home_feed.normalize_playlist(item) for item in (community_playlists or []))
-            if normalized and (normalized.get('playlistId') or normalized.get('id') or normalized.get('browseId')) not in featured_ids
-        ]
-        return jsonify({
-            # Keep playlists for older clients while the UI moves to the
-            # explicit shelves below.
-            'playlists': normalized_featured_playlists,
-            'featured_playlists': normalized_featured_playlists,
-            'community_playlists': normalized_community_playlists,
-            'songs': songs or [],
-            'albums': albums or [],
-        })
-    except Exception as e:
-        logger.warning("Explore mood lookup failed: %s", e)
-        return jsonify({'error': str(e)}), 500
-
-
-
-@app.route("/alexa/suggest/", methods=["GET"])
-async def alexa_suggest():
-    """Return YouTube Music search suggestions for the remote's search bar.
-    Client-side JS can't call YT Music directly (CORS / no public key), so we
-    proxy get_search_suggestions() here."""
-    query = (request.args.get("q") or "").strip()
-    if not query:
-        return jsonify({'suggestions': []})
-    try:
-        # Never use the host's authenticated YouTube Music session for a
-        # guest's suggestions.
-        ytmusic = _catalog_client()
-        raw = await asyncio.to_thread(ytmusic.get_search_suggestions, query)
-    except Exception as e:
-        logger.error("[alexa/suggest] failed: %s", e)
-        return jsonify({'suggestions': []})
-    # get_search_suggestions returns a list of strings (or dicts with 'text'
-    # when detailed=True). Normalise to plain strings, keep the top few.
-    suggestions = []
-    for item in raw or []:
-        if isinstance(item, str):
-            suggestions.append(item)
-        elif isinstance(item, dict) and item.get("text"):
-            suggestions.append(item["text"])
-        if len(suggestions) >= 8:
-            break
-    return jsonify({'suggestions': suggestions})
+@app.context_processor
+def _browser_cache_scope():
+    # A new login must not reuse an earlier browser session's private UI state.
+    sid = session.get('mu_sid') or session.get('sid')
+    if not sid:
+        return {'browser_scope': ''}
+    message = f"browser-cache:{_current_identity()}:{sid}".encode()
+    return {'browser_scope': hmac.new(app.secret_key.encode() if isinstance(app.secret_key, str)
+                                      else app.secret_key, message, hashlib.sha256).hexdigest()[:32]}
 
 
 def _render_root_shell():
@@ -14551,7 +12575,7 @@ def _render_root_shell():
         return _no_store(app.make_response(render_template(
             'remote.html', asset_v=_STATIC_VERSION,
             jam_guest=True, remote_username='Jam guest', is_authenticated=False,
-            jam_invite_path='/jam-invite/' + session['jam'])))
+            jam_invite_path='/jam-invite/' + (_jam_members.invite(session['jam']) or ''))))
     # Keep the stale marker long enough to render an explicit terminal Jam
     # page. Clearing it first used to make a guest refresh land on /login/.
     if session.get('jam'):
@@ -15013,187 +13037,9 @@ def favicon():
     return Response(svg, mimetype='image/svg+xml')
 
 
-# ---------- PWA (installable web remote) ----------
-# Served inline (no template) so the remote can be "Add to Home Screen" /
-# installed as a standalone app. The manifest + service worker are listed in
-# _PUBLIC_PATHS because the browser fetches them without the ?key= param.
+from pwa_routes import register_pwa
 
-_MANIFEST = {
-    "name": "Music Box Remote",
-    "short_name": "Music Box",
-    "description": "Control YouTube Music playback on your Alexa devices.",
-    "id": "/",
-    "start_url": "/",
-    "scope": "/",
-    "display": "standalone",
-    # A tap on the icon should focus the already-running remote, not spawn a
-    # second window with its own SSE stream.
-    "launch_handler": {"client_mode": "navigate-existing"},
-    # Let the tablet follow its physical orientation. Forcing portrait here
-    # makes an installed PWA keep the narrow mobile layout even in landscape.
-    "orientation": "any",
-    "background_color": "#0a0a0a",
-    "theme_color": "#0a0a0a",
-    "categories": ["music", "entertainment"],
-    "icons": [
-        {"src": "/static/icons/icon-192.svg", "sizes": "192x192", "type": "image/svg+xml", "purpose": "any"},
-        {"src": "/static/icons/icon-512.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable"},
-    ],
-}
-
-
-@app.route("/manifest.webmanifest")
-def manifest():
-    # Installed PWAs may retain the manifest independently of normal page
-    # assets. Do not let the old portrait lock survive an orientation change.
-    response = Response(json.dumps(_MANIFEST), mimetype="application/manifest+json")
-    response.headers["Cache-Control"] = "no-store, max-age=0"
-    return response
-
-
-# Service worker: precaches the app shell assets under a cache versioned by
-# _STATIC_VERSION and serves them cache-first, so an installed PWA paints
-# without touching the network. Page navigations stay network-first (auth
-# redirects and fresh HTML must win) with the last good shell as an offline
-# fallback — combined with the localStorage state cache in remote.js, opening
-# the app offline still shows the last known player. API, SSE, and audio
-# now-playing requests and audio proxy requests are never intercepted.
-# Staleness is handled by versioning:
-# any static file change alters _STATIC_VERSION, byte-changing this source,
-# which makes the browser re-install the worker and precache fresh copies
-# (install fetches bypass the HTTP cache via cache: 'no-cache').
-_SERVICE_WORKER_TEMPLATE = """\
-const VERSION = '__VERSION__';
-const STATIC_CACHE = 'mb-static-' + VERSION;
-const PAGE_CACHE = 'mb-pages-' + VERSION;
-const SHELL_CACHE_KEY = '/__app_shell__';
-const SPA_PATHS = [
-  '/', '/remote/', '/home', '/search', '/playlist', '/album', '/artist',
-  '/artist/songs', '/explore', '/library', '/history', '/mood', '/now-playing',
-];
-const PRECACHE = __PRECACHE_JSON__;
-
-self.addEventListener('install', (e) => {
-  e.waitUntil((async () => {
-    const cache = await caches.open(STATIC_CACHE);
-    await Promise.allSettled(PRECACHE.map(
-      async (u) => {
-        const response = await fetch(u + '?v=' + VERSION, { cache: 'no-cache' });
-        if (response.ok) await cache.put(u, response);
-      }));
-    await self.skipWaiting();
-  })());
-});
-
-self.addEventListener('activate', (e) => {
-  e.waitUntil((async () => {
-    for (const key of await caches.keys()) {
-      if (key.startsWith('mb-static-') && key !== STATIC_CACHE) await caches.delete(key);
-      if (key.startsWith('mb-pages-') && key !== PAGE_CACHE) await caches.delete(key);
-    }
-    await self.clients.claim();
-    // Notify all clients about the update
-    const claimClients = await self.clients.matchAll();
-    claimClients.forEach(function(c) {
-      c.postMessage({ type: 'sw-update' });
-    });
-  })());
-});
-
-const OFFLINE_HTML = '<!doctype html><meta charset="utf-8">'
-  + '<meta name="viewport" content="width=device-width,initial-scale=1">'
-  + '<title>Music Box</title>'
-  + '<body style="background:#0a0a0a;color:#eee;font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0">'
-  + '<div style="text-align:center"><h1 style="font-weight:600">Offline</h1>'
-  + '<p>Music Box needs a connection to reach your speakers.</p></div>';
-
-self.addEventListener('fetch', (e) => {
-  const req = e.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== location.origin) return;
-
-  // A newer HTML shell can be served before its worker takes control.
-  // Requests for a different version must bypass this worker's asset cache.
-  if (PRECACHE.includes(url.pathname)) {
-    if (url.search && url.search !== '?v=' + VERSION) return;
-    e.respondWith((async () => {
-      const cache = await caches.open(STATIC_CACHE);
-      const cached = await cache.match(url.pathname);
-      if (cached) return cached;
-      const resp = await fetch(url.pathname + '?v=' + VERSION);
-      if (resp.ok) await cache.put(url.pathname, resp.clone());
-      return resp;
-    })());
-    return;
-  }
-
-  // Page navigations: network-first, falling back to the last good shell.
-  if (req.mode === 'navigate') {
-    e.respondWith((async () => {
-      const isSpaNavigation = SPA_PATHS.includes(url.pathname);
-      try {
-        const resp = await fetch(req);
-        // Auth redirect (302 to /login/ etc.) comes back opaque for
-        // navigations — hand it straight to the browser to follow. Never
-        // cache it, and never mask it with the cached logged-in shell.
-        if (resp.type === 'opaqueredirect' || resp.redirected) return resp;
-        if (resp.ok && resp.type === 'basic' && isSpaNavigation) {
-          const cache = await caches.open(PAGE_CACHE);
-          await cache.put(SHELL_CACHE_KEY, resp.clone());
-        }
-        return resp;
-      } catch (_) {
-        const cache = await caches.open(PAGE_CACHE);
-        const cached = isSpaNavigation ? await cache.match(SHELL_CACHE_KEY) : null;
-        return cached || new Response(OFFLINE_HTML, { headers: { 'Content-Type': 'text/html' } });
-      }
-    })());
-  }
-  // Everything else (API, SSE stream, audio proxy) goes straight to the
-  // network — no respondWith, so the browser handles it natively.
-});
-"""
-def _app_shell_asset_paths():
-    """Pathnames of the external CSS/JS the shell loads (no ?v= query).
-
-    The page references these with ?v=<asset_v>; the service worker precaches
-    bare pathnames. Only unversioned requests and requests for the worker's
-    own version may use that precache.
-    """
-    paths = []
-    for rel in ('css', 'js'):
-        subdir = os.path.join(_TEMPLATE_STATIC_DIR, rel)
-        try:
-            names = sorted(os.listdir(subdir))
-        except OSError:
-            continue
-        for name in names:
-            if name.endswith(('.css', '.js')):
-                paths.append('/static/%s/%s' % (rel, name))
-    if os.path.isfile(os.path.join(_TEMPLATE_STATIC_DIR, 'playlists.js')):
-        paths.append('/static/playlists.js')
-    return paths
-
-
-_SERVICE_WORKER_ASSETS = (
-    ['/static/icons/icon-192.svg', '/static/icons/icon-512.svg',
-     '/favicon.ico', '/manifest.webmanifest']
-    + _app_shell_asset_paths()
-)
-_SERVICE_WORKER = (_SERVICE_WORKER_TEMPLATE
-                   .replace('__VERSION__', _STATIC_VERSION)
-                   .replace('__PRECACHE_JSON__',
-                            json.dumps(_SERVICE_WORKER_ASSETS, indent=2)))
-
-
-@app.route("/service-worker.js")
-def service_worker():
-    # Served from the origin root so its scope covers the whole site.
-    # no-cache: the browser revalidates this file on navigations, so a new
-    # _STATIC_VERSION rolls out to installed PWAs promptly.
-    return Response(_SERVICE_WORKER, mimetype="application/javascript",
-                    headers={"Cache-Control": "no-cache"})
+register_pwa(app, _TEMPLATE_STATIC_DIR, _STATIC_VERSION)
 
 
 # Main entry point

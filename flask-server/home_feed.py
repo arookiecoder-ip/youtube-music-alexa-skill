@@ -2,6 +2,8 @@ import time
 import copy
 import hashlib
 
+from track_metadata import _clean_artist_credit as _clean_artist_name
+
 SCHEMA_VERSION = 2
 
 # Allowed ENUMS
@@ -39,22 +41,6 @@ def _get_best_thumbnail(thumbnails):
     # Find thumbnail with max width
     best = max(thumbnails, key=lambda t: t.get('width', 0) if isinstance(t, dict) else 0, default=None)
     return best.get('url', "") if best and isinstance(best, dict) else ""
-
-_GENERIC_ARTIST_LABELS = frozenset({
-    'release', 'releases', 'album', 'song', 'music', 'video',
-})
-
-def _clean_artist_name(name):
-    """Strip a "- Topic" uploader-channel suffix / generic label so home-feed
-    cards don't show the wrong "artist" (mirrors server.py's
-    _clean_artist_credit -- kept local here to avoid a circular import)."""
-    name = str(name or '').strip()
-    # Match without the leading space: stripping the whole string first (as a
-    # previous version did) eats that leading space off a name that is *only*
-    # "- Topic", so `name.endswith(' - Topic')` would miss it after the strip.
-    if name.endswith('- Topic'):
-        name = name[:-len('- Topic')].strip()
-    return '' if name.casefold() in _GENERIC_ARTIST_LABELS else name
 
 def _construct_target(kind, item_id):
     if not item_id:
@@ -359,20 +345,23 @@ def assemble_home_feed(sources):
     """
     shelves = []
     seen_shelf_ids = set()
-    global_item_keys = set()
     filters = set(["all"])
     
     def add_shelf(shelf_id, title, layout, source_name, raw_items, normalizer_func, shelf_filters=None):
         if shelf_id in seen_shelf_ids:
             return
         normalized = []
+        seen_items = set()
         for ri in raw_items:
             ni = normalizer_func(ri)
             if ni:
                 # Dedupe inside shelf based on specific entity id/type
                 dedupe_key = ni['key']
-                if dedupe_key not in [i['key'] for i in normalized]:
+                if dedupe_key not in seen_items:
+                    seen_items.add(dedupe_key)
                     normalized.append(ni)
+                    if len(normalized) >= MAX_ITEMS_PER_SHELF:
+                        break
         
         # Optionally global cross-shelf dedupe? 
         # "controlled cross-shelf repetition": some dupes allowed across semantically different shelves.
@@ -396,7 +385,9 @@ def assemble_home_feed(sources):
     # 2. YTM Home native (mix of shelves)
     ytm_home = sources.get('ytm_home', [])
     if isinstance(ytm_home, list):
-        for idx, ytm_shelf in enumerate(ytm_home):
+        for ytm_shelf in ytm_home:
+            if len(shelves) >= MAX_SHELVES:
+                break
             if not isinstance(ytm_shelf, dict):
                 continue
             title = _get_text(ytm_shelf.get('title'))

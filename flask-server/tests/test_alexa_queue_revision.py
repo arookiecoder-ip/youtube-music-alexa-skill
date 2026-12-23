@@ -19,6 +19,25 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def decision(self, **extra):
         return self.client.get('/next_track/', query_string=dict(after='A', token='0|A|attempt', protocol='2', key=server.API_KEY, **extra)).json
 
+    def test_voice_shuffle_commits_occurrences_and_invalidates_buffered_track(self):
+        decision = self.decision()['decision_id']
+        def post(**change):
+            body = dict(event='shuffle', token='0|A|attempt', before=['A','B','C'],
+                        queue_index=0, permutation=[0,2,1])
+            return self.client.post('/alexa/state_event/', query_string={'key':server.API_KEY},
+                                    json={**body, **change})
+        with mock.patch.object(server, '_notify_sse'):
+            for bad in ([0,0,1], [True,0,2], [2,1,3], []):
+                self.assertEqual(post(permutation=bad).status_code, 400)
+            self.assertEqual(post(token='stale').status_code, 409)
+            self.output['playback_output'] = 'phone'
+            self.assertEqual(post().status_code, 409)
+            self.output['playback_output'] = 'alexa'
+            self.assertTrue(post().json['shuffle_applied'])
+            self.assertEqual(post().status_code, 409)
+        self.assertFalse(self.decision(validate=decision)['valid'])
+        self.assertEqual(self.decision()['track']['video_id'], 'C')
+
     def test_lyrics_boundary_requires_delivery_and_current_queue_intent(self):
         self.decision()
         server._now_playing.update(playback_processing=False, title='First', artist='Artist', thumbnail='')

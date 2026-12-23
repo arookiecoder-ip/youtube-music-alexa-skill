@@ -407,7 +407,12 @@
         window.renderJam(data);
         return;
       }
-      if (state && data.playback.revision < state.playback.revision) return;
+      if (state && state.playback.queue_epoch === data.playback.queue_epoch &&
+          data.playback.revision < state.playback.revision) return;
+      if (data.url && requestedState?.url !== data.url) {
+        window.renderJam(data);
+        if (revision !== generation) return;
+      }
       if (!data.playback.queue) data.playback.queue = state.playback.queue;
       state = data;
       publishPlayback(state.playback);
@@ -464,7 +469,14 @@
   }
 
   function syncPlayback(value) {
-    if (requestedState?.active === value.active && requestedState?.url === value.url && !stopped) return;
+    const epoch = value.queue_epoch || value.playback?.queue_epoch;
+    const currentEpoch = state?.playback?.queue_epoch || requestedState?.queue_epoch || requestedState?.playback?.queue_epoch;
+    if (requestedState?.active && value.active && !stopped &&
+        (requestedState.url === value.url || (epoch && epoch === currentEpoch))) {
+      // Rotating an invite changes the URL, never the current audio source.
+      requestedState = value;
+      return;
+    }
     requestedState = value;
     generation++;
     clearTimeout(timer);

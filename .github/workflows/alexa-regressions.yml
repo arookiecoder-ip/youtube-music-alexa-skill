@@ -1,10 +1,10 @@
 name: Alexa playback regressions
 on:
   pull_request:
-    paths: ['flask-server/**', 'lambda/**', 'alexa-endpoint/**', 'docker-compose.alexa-endpoint.yml', 'browser-auth/**', 'network-egress/**', 'skill-package/**', 'skill-package-multiuser/**', 'docker-compose.yml', 'Caddyfile*', 'scripts/run-regressions.py', '.github/workflows/alexa-regressions.yml']
+    paths: ['flask-server/**', 'lambda/**', 'alexa-private-skill/**', 'scripts/package-private-skill.py', 'scripts/tests/**', 'alexa-endpoint/**', 'docker-compose.alexa-endpoint.yml', 'browser-auth/**', 'network-egress/**', 'skill-package/**', 'skill-package-multiuser/**', 'docker-compose.yml', 'Caddyfile*', 'scripts/run-regressions.py', '.github/workflows/alexa-regressions.yml']
   push:
     branches: [master]
-    paths: ['flask-server/**', 'lambda/**', 'alexa-endpoint/**', 'docker-compose.alexa-endpoint.yml', 'browser-auth/**', 'network-egress/**', 'skill-package/**', 'skill-package-multiuser/**', 'docker-compose.yml', 'Caddyfile*', 'scripts/run-regressions.py', '.github/workflows/alexa-regressions.yml']
+    paths: ['flask-server/**', 'lambda/**', 'alexa-private-skill/**', 'scripts/package-private-skill.py', 'scripts/tests/**', 'alexa-endpoint/**', 'docker-compose.alexa-endpoint.yml', 'browser-auth/**', 'network-egress/**', 'skill-package/**', 'skill-package-multiuser/**', 'docker-compose.yml', 'Caddyfile*', 'scripts/run-regressions.py', '.github/workflows/alexa-regressions.yml']
   workflow_dispatch:
     inputs:
       deployment_images:
@@ -28,7 +28,7 @@ jobs:
 
   playback-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -47,7 +47,11 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm test
-      - name: All isolated server and web logic regressions
+      - name: Verify private skill source and ZIP
+        run: python scripts/package-private-skill.py --check
+      - name: Exercise unpacked private Lambda
+        run: python -m pytest -q scripts/tests
+      - name: Run isolated regression files
         run: python scripts/run-regressions.py --results test-results
       - name: Upload server and web regression results
         if: always()
@@ -62,7 +66,7 @@ jobs:
 
   status-dashboard-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       STATUS_SCREENSHOT_DIR: ${{ github.workspace }}/status-artifacts
     steps:
@@ -92,7 +96,7 @@ jobs:
           node --check flask-server/templates/static/js/status-activity.js
           node flask-server/tests/test_status_ui.js
       - name: Desktop and mobile Chromium checks
-        run: python -m pytest -q flask-server/tests/browser/test_status_dashboard.py flask-server/tests/browser/test_collection_playback.py flask-server/tests/browser/test_shared_playback_feedback.py flask-server/tests/browser/test_progress_hit_area.py flask-server/tests/browser/test_artist_collections.py flask-server/tests/browser/test_account_signin.py flask-server/tests/browser/test_account_layout.py --junitxml=status-artifacts/browser-tests.xml
+        run: python -m pytest -q flask-server/tests/browser/ --junitxml=status-artifacts/browser-tests.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

@@ -161,7 +161,7 @@
       window._playlistsData.liked_songs.includes(track.video_id));
     const like = `<svg viewBox="0 0 24 24" fill="${liked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>`;
     const more = '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
-    return `<button class="result-like-btn${liked ? ' liked' : ''}" type="button" title="${liked ? 'Dislike' : 'Like'}" data-vid="${escapeHtml(track.video_id)}">${like}</button>` +
+    return `<button class="result-like-btn${liked ? ' liked' : ''}" type="button" title="${liked ? 'Unlike' : 'Like'}" data-vid="${escapeHtml(track.video_id)}">${like}</button>` +
       `<button class="result-more-btn" type="button" title="More options">${more}</button>`;
   }
 

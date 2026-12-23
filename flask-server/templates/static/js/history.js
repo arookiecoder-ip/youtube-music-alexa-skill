@@ -8,47 +8,26 @@
   // empty state). Flipped by `loadHistory` on either outcome.
   if (state._historyLoaded === undefined) state._historyLoaded = false;
 
+let historyRevision = 0;
 async function loadHistory() {
   if (!state._loggedIn || window.JAM_GUEST) return;
+  const revision = ++historyRevision;
   try {
     const history = await api('/history/?limit=100');
-    const fresh = Array.isArray(history) ? history.filter(e => e && e.video_id) : [];
-    const prevTopId = state._historyCache.length ? state._historyCache[0].video_id : null;
-    const newTopId  = fresh.length ? fresh[0].video_id : null;
-    state._historyCache = fresh;
-    state._historyLoaded = true;
-    syncHistoryTriggerVisibility();
-    // Keep the page current if it is visible.
-    const page = document.getElementById('history-page');
-    if (page && !page.hidden) {
-      const isNewTop = newTopId && newTopId !== prevTopId;
-      const list = page.querySelector('.history-list');
-      if (isNewTop && list) {
-        // A genuinely new song appeared at the top — prepend it animated and
-        // remove any existing row for the same id (avoids duplicates from the
-        // optimistic insert above).
-        list.querySelectorAll('.history-item').forEach(el => {
-          if (el.dataset.videoId === newTopId) el.remove();
-        });
-        const row = _buildHistoryRow(fresh[0]);
-        row.classList.add('history-item-new');
-        row.dataset.videoId = newTopId;
-        list.prepend(row);
-      } else if (!list) {
-        // Page open but no list yet — full render.
-        renderHistoryModalList(state._historyCache);
-      }
-      // If only metadata changed (same top), leave the list as-is.
-    }
-  } catch (e) {
-    console.error('Failed to load history', e);
-    state._historyLoaded = true;
-    // If the user opened the history page while the fetch was already
-    // failing, swap any stale skeleton for the empty state so the page
-    // doesn't sit at a loading indicator forever.
-    const page = document.getElementById('history-page');
-    if (page && !page.hidden) renderHistoryModalList(state._historyCache);
+    if (revision !== historyRevision) return;
+    if (!Array.isArray(history)) throw new Error('Unexpected history response');
+    state._historyCache = history.filter(e => e && e.video_id);
+    state._historyError = '';
+  } catch (error) {
+    if (revision !== historyRevision) return;
+    state._historyError = error.status === 403
+      ? 'Connect YouTube Music to view history.' : 'Could not refresh history.';
+    if (error.status === 403) state._historyCache = [];
   }
+  state._historyLoaded = true;
+  syncHistoryTriggerVisibility();
+  const page = document.getElementById('history-page');
+  if (page && !page.hidden) renderHistoryModalList(state._historyCache);
 }
 
 function _historyDateBucket(now, playedAt) {
@@ -66,7 +45,7 @@ function _historyDateBucket(now, playedAt) {
 }
 
 function syncHistoryTriggerVisibility() {
-  const show = state._loggedIn && state._historyCache.length > 0;
+  const show = state._loggedIn && !window.JAM_GUEST;
   document.getElementById('history-modal-btn').hidden = !show;
 }
 
@@ -105,7 +84,7 @@ function _buildHistoryRow(entry) {
         : (entry.channelId || entry.channel_id || ''), entry.video_id || entry.videoId || '')}${entry.play_count > 1 ? '<span class="play-count-badge">\u00d7' + entry.play_count + '</span>' : ''}</div>
     </div>
     ${duration ? `<span class="track-duration">${escHtml(duration)}</span>` : ''}
-    <button class="result-like-btn history-like-btn${isLikedHistory ? ' liked' : ''}" type="button" title="${isLikedHistory ? 'Dislike' : 'Like'}">${heartSvgHistory}</button>
+    <button class="result-like-btn history-like-btn${isLikedHistory ? ' liked' : ''}" type="button" title="${isLikedHistory ? 'Unlike' : 'Like'}">${heartSvgHistory}</button>
   `;
 
   // Artist name clicks: navigate on desktop (stopping the row's play
@@ -127,8 +106,31 @@ function _buildHistoryRow(entry) {
     });
   }
 
-  // No per-row remove control by design — Clear (with confirmation) is the
-  // only way to modify history from this page.
+  if (entry.history_id) {
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.className = 'result-like-btn';
+    remove.title = 'Remove this listen from history';
+    remove.setAttribute('aria-label', remove.title);
+    remove.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      if (!window.confirm('Remove this listen from YouTube Music history?')) return;
+      remove.disabled = true;
+      try {
+        const result = await window.apiDelete('/history/' + encodeURIComponent(entry.video_id),
+          { history_id: entry.history_id });
+        if (!result.ok) throw new Error('Removal was not confirmed');
+        state._historyCache = state._historyCache.filter(row => row.history_id !== entry.history_id);
+      } catch (error) {
+        if (window.toast) window.toast(error.message, 'error');
+      } finally {
+        remove.disabled = false;
+        await loadHistory();
+      }
+    });
+    el.appendChild(remove);
+  }
   el.addEventListener('click', () => {
     playFromQueue({
       video_id: entry.video_id,
@@ -174,6 +176,15 @@ function renderHistoryModalList(history) {
   const body = document.getElementById('history-page-body');
   const items = Array.isArray(history) ? history.filter(e => e && e.video_id) : [];
   if (!body) return;
+  body.replaceChildren();
+  if (state._historyError) {
+    const retry = document.createElement('button');
+    retry.className = 'history-page-empty';
+    retry.textContent = state._historyError + ' Retry';
+    retry.onclick = loadHistory;
+    body.appendChild(retry);
+    if (!items.length) return;
+  }
   if (items.length === 0) {
     // Until the first fetch resolves we cannot tell "empty" apart from
     // "still loading". Render a content-shaped skeleton (matching real
@@ -187,23 +198,21 @@ function renderHistoryModalList(history) {
     return;
   }
   const now = Date.now() / 1000;
-  const buckets = { 'Today': [], 'Yesterday': [], 'This Week': [], 'Older': [] };
+  const buckets = new Map();
   for (const entry of items) {
-    const bucket = _historyDateBucket(now, entry.played_at);
-    buckets[bucket].push(entry);
+    const label = entry.played || (entry.played_at > 0 ? _historyDateBucket(now, entry.played_at) : 'Recent listens');
+    if (!buckets.has(label)) buckets.set(label, []);
+    buckets.get(label).push(entry);
   }
   const list = document.createElement('div');
   list.className = 'history-list';
-  for (const label of ['Today', 'Yesterday', 'This Week', 'Older']) {
-    const group = buckets[label];
-    if (!group.length) continue;
+  for (const [label, group] of buckets) {
     const header = document.createElement('div');
     header.className = 'history-date-header';
     header.textContent = label;
     list.appendChild(header);
     for (const entry of group) list.appendChild(_buildHistoryRow(entry));
   }
-  body.innerHTML = '';
   body.appendChild(list);
 }
 

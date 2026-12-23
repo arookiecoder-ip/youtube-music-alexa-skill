@@ -14,6 +14,7 @@
   // Prevent rapid taps/swipes for the same song from sending overlapping
   // opposite mutations whose responses could arrive out of order.
   var _likeRequestsInFlight = new Set();
+  let likeRevision = 0;
 
   /**
    * Fetch the current liked video IDs from the server and refresh all heart
@@ -21,8 +22,11 @@
    */
   async function loadLikedSongs() {
     if (!window.IS_AUTHENTICATED || window.JAM_GUEST) return;
+    if (_likeRequestsInFlight.size) return;
+    const revision = ++likeRevision;
     try {
       var data = await window.api('/api/liked_songs/');
+      if (revision !== likeRevision) return;
       if (Array.isArray(data.liked_songs)) {
         _playlistsData.liked_songs = data.liked_songs;
       }
@@ -50,6 +54,7 @@
 
     var videoId = item.video_id;
     if (_likeRequestsInFlight.has(videoId)) return;
+    likeRevision++;
     _likeRequestsInFlight.add(videoId);
     var liked_songs = _playlistsData.liked_songs || [];
     var isCurrentlyLiked = liked_songs.includes(videoId);
@@ -113,15 +118,15 @@
       var oldSvg = btn.querySelector('svg');
       if (oldSvg) oldSvg.remove();
       btn.insertAdjacentHTML('afterbegin', svg);
-      label.textContent = liked ? 'Dislike' : 'Like';
+      label.textContent = liked ? 'Unlike' : 'Like';
     } else {
       btn.innerHTML = svg;
       // An icon-only heart has no text an AT can read, and a title tooltip is
       // not a dependable name. The label has to follow the state flip.
-      btn.setAttribute('aria-label', liked ? 'Dislike' : 'Like');
+      btn.setAttribute('aria-label', liked ? 'Unlike' : 'Like');
     }
     btn.classList.toggle('liked', !!liked);
-    btn.title = liked ? 'Dislike' : 'Like';
+    btn.title = liked ? 'Unlike' : 'Like';
   }
 
   /** Refresh all .result-like-btn elements on the page that match a video ID. */
@@ -131,8 +136,8 @@
     document.querySelectorAll('.result-like-btn[data-vid="' + videoId + '"]').forEach(function(b) {
       b.innerHTML = liked ? heartFilled : heartEmpty;
       b.classList.toggle('liked', !!liked);
-      b.title = liked ? 'Dislike' : 'Like';
-      b.setAttribute('aria-label', liked ? 'Dislike' : 'Like');
+      b.title = liked ? 'Unlike' : 'Like';
+      b.setAttribute('aria-label', liked ? 'Unlike' : 'Like');
     });
   }
 

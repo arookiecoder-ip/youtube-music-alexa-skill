@@ -98,7 +98,7 @@
           "summary": "Your music on Alexa."
         }
       },
-      "testingInstructions": "Private development skill. Configure MUSICBOX_SERVER_URL, MUSICBOX_EMAIL and MUSICBOX_ALEXA_TOKEN; enable and grant customer email permission. Pairing codes are disabled."
+      "testingInstructions": "Private development skill. Configure MUSICBOX_SERVER_URL, MUSICBOX_ACCOUNT_ID and MUSICBOX_ALEXA_TOKEN; enable and grant customer email permission. Pairing codes are disabled."
     },
     "permissions": [
       {

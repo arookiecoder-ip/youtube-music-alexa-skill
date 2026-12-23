@@ -2,12 +2,15 @@
 import secrets
 import time
 
+from server_storage import SchemaReady
+
 
 class JamMembers:
-    def __init__(self, database):
+    def __init__(self, database, *, schema_key=lambda: None):
         self.database = database
+        self.ensure = SchemaReady(self._initialize, schema_key)
 
-    def ensure(self):
+    def _initialize(self):
         with self.database() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS jam_members (
                 id TEXT PRIMARY KEY, token TEXT NOT NULL, user_id TEXT,
@@ -17,11 +20,32 @@ class JamMembers:
             db.execute('CREATE INDEX IF NOT EXISTS jam_members_room ON jam_members(token)')
             db.commit()
 
-    def join(self, token, user_id, name, device_id='', previous=None):
+    def invite(self, token):
+        with self.database() as db:
+            row = db.execute("SELECT COALESCE(invite,token) FROM jam_tokens WHERE token=?", (token,)).fetchone()
+            return row[0] if row else None
+
+    def resolve(self, invite):
+        with self.database() as db:
+            row = db.execute("SELECT token FROM jam_tokens WHERE invite=? OR (invite IS NULL AND token=?)", (invite, invite)).fetchone()
+            return row[0] if row else None
+
+    def rotate(self, token, previous):
+        invite = secrets.token_urlsafe(24)
+        with self.database() as db:
+            changed = db.execute("UPDATE jam_tokens SET invite=? WHERE token=? AND COALESCE(invite,token)=?",
+                                 (invite, token, previous)).rowcount
+            db.commit()
+        return invite if changed else None
+
+    def join(self, token, user_id, name, device_id='', previous=None, *, invite=None):
         self.ensure()
         with self.database() as db:
             # Serialize retries from separate workers before looking up membership.
             db.execute('BEGIN IMMEDIATE')
+            if invite is not None and not db.execute(
+                    'SELECT 1 FROM jam_tokens WHERE token=? AND COALESCE(invite,token)=?', (token, invite)).fetchone():
+                raise PermissionError('This invitation has expired.')
             if user_id and db.execute('SELECT 1 FROM jam_members WHERE token=? AND user_id=? AND removed=1', (token, user_id)).fetchone():
                 raise PermissionError('The host removed you from this Jam.')
             # App login cookies can be renewed without retaining jam_member.

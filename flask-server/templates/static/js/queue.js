@@ -1528,38 +1528,8 @@ async function playFromQueue(item, queueIndex, openPlaybackPage) {
     toast('Playing', 'ok');
     if (openPlaybackPage && window.matchMedia('(min-width: 900px)').matches) window.navigateTo('#now-playing');
     schedulePollNowPlaying(3000);
-    // Optimistically prepend this song to history right away so "Recently
-    // Played" shows it immediately without waiting for the server webhook.
-    const optimisticEntry = {
-      video_id: item.video_id,
-      title: item.title || '',
-      artist: item.artist || '',
-      thumbnail_url: (item.thumbnail && item.thumbnail.url) || item.thumbnail || '',
-      play_count: 1,
-    };
-    state._historyCache = [optimisticEntry, ...state._historyCache.filter(e => e.video_id !== item.video_id)].slice(0, 100);
-    syncHistoryTriggerVisibility();
-    // If the modal is open, prepend the new row with a slide-in animation.
-    const historyPage = document.getElementById('history-page');
-    if (historyPage && !historyPage.hidden) {
-      const list = historyPage.querySelector('.history-list');
-      if (list) {
-        // Remove stale entry for same song if present
-        list.querySelectorAll('.history-item').forEach(el => {
-          if (el.dataset.videoId === item.video_id) el.remove();
-        });
-        const row = _buildHistoryRow(optimisticEntry);
-        row.classList.add('history-item-new');
-        row.dataset.videoId = item.video_id;
-        list.prepend(row);
-        // Add divider below new item if there's a sibling
-        const next = row.nextElementSibling;
-        if (next) next.style.borderTop = '1px solid var(--border)';
-      } else {
-        renderHistoryModalList(state._historyCache);
-      }
-    }
-    // Still schedule server refreshes to pick up proper metadata / dedup
+    // The provider owns listening history. A play request can still fail and
+    // must not erase earlier listens to the same video.
     scheduleHistoryRefresh();
   } catch (e) {
     if (!window.isCurrentPlayIntent(mySeq)) return;

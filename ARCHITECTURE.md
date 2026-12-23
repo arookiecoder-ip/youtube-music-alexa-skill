@@ -35,7 +35,14 @@ An accepted HTTP request, prepared URL, opened proxy connection, `PlaybackStarte
 
 | Path | Responsibility |
 | --- | --- |
-| [flask-server/server.py](flask-server/server.py) | HTTP composition, account/catalog routes, shared queue/output coordination, skill webhooks, web UI and integration boundaries. |
+| [server.py](flask-server/server.py) | Flask app, access checks, account and playlist routes, shared queue and output coordination, skill webhooks and feature registration. |
+| [album_routes.py](flask-server/album_routes.py), [artist_routes.py](flask-server/artist_routes.py), [explore_routes.py](flask-server/explore_routes.py) | Album details, artwork, artist profiles, releases, Explore, moods and search suggestions. |
+| [catalog_errors.py](flask-server/catalog_errors.py), [track_metadata.py](flask-server/track_metadata.py) | Shared identifier checks, error classification, artist credits and thumbnails. |
+| [history_routes.py](flask-server/history_routes.py) | Provider listening history and verified removal of an individual listen. |
+| [feed_cache.py](flask-server/feed_cache.py), [home_sources.py](flask-server/home_sources.py), [recommendations.py](flask-server/recommendations.py) | Account-scoped refreshes, Home shelves, history-seeded radio and chart fallback. |
+| [jam_routes.py](flask-server/jam_routes.py), [jam_discovery.py](flask-server/jam_discovery.py) | Room and invite HTTP handlers and anonymous guest discovery. [jam_rooms.py](flask-server/jam_rooms.py) applies queue and output transitions. |
+| [server_storage.py](flask-server/server_storage.py) | SQLite connections, serialized migrations and one-time schema checks for each Jam repository. |
+| [pwa_routes.py](flask-server/pwa_routes.py) | Web manifest, versioned static assets and a neutral offline page. |
 | [youtube_stream.py](flask-server/youtube_stream.py) | Bounded worker RPC, authenticated progressive relay, ranges, stream capacity and sanitized errors. |
 | [youtube-stream/resolver.mjs](flask-server/youtube-stream/resolver.mjs) | Persistent YouTube.js YTMUSIC session, pinned AAC format, bounded/coalesced URL resolution and credential/player reset. |
 | [current_audio.py](flask-server/current_audio.py) | One temporary current-track file, sparse range accounting, validators and generation-fenced retention. |
@@ -51,6 +58,20 @@ An accepted HTTP request, prepared URL, opened proxy connection, `PlaybackStarte
 | [status_monitor.py](flask-server/status_monitor.py), [status_journal.py](flask-server/status_journal.py) | Bounded process/request/resource telemetry and operational journal. |
 | [templates/static/js](flask-server/templates/static/js) | Web state acceptance, local browser rendering, device presence and UI. |
 | [lambda/lambda_function.py](lambda/lambda_function.py), [player.py](lambda/mediaUtils/player.py) | Custom-skill intents, AudioPlayer events, exact armed plays and authoritative successor requests. |
+
+## Feed refresh and account isolation
+
+The Home page calls `/api/home/`. Jam guests use `/api/jam/home/` and an anonymous catalog client. The separate `/recommendations/` endpoint supplies a radio mix to clients that request one. Loading Home does not automatically start five radio requests.
+
+A cache hit returns immediately. A refresh can serve earlier results from the same account and credential generation for up to 15 minutes. Home marks such responses as stale so the web player can check again. Changing or revoking credentials invalidates the old feed. A late worker cannot publish after its job has been replaced or dropped.
+
+| Feed | Normal lifetime | Minimum forced refresh interval | Cold request wait | Maximum concurrent builds |
+| --- | --- | --- | --- | --- |
+| Account Home | 180 seconds | 30 seconds | 8 seconds | 4 |
+| Radio mix | 180 seconds | 60 seconds | 2 seconds | 4 |
+| Public Jam Home | 300 seconds | No force option | 5 seconds | 1 |
+
+Limits apply per process and per feed. Each account cache holds at most 64 entries. Provider calls run outside the cache lock under the requesting playback identity. A wait limit releases the HTTP request while an unfinished worker retains its slot until it returns. A failed build backs off for five seconds without extending the age of old data.
 
 ## Progressive audio
 

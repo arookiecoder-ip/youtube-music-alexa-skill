@@ -108,16 +108,10 @@ class PersonalizedCacheTests(unittest.TestCase):
         self.assertEqual(b[0]['title'],'B private like')
         self.assertEqual(len(scope['_playlist_tracks_cache']),2)
 
-    def test_home_cache_is_bounded_and_reuses_locks_after_eviction(self):
-        import collections
-        import time
-        tree = ast.parse((Path(__file__).parents[1]/'server.py').read_text())
-        node = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='_IdentitySlotCache')
-        scope=dict(collections=collections,threading=threading,time=time)
-        exec(compile(ast.Module(body=[node],type_ignores=[]),'server.py','exec'),scope)
-        cache=scope['_IdentitySlotCache'](maxsize=2)
-        lock=cache.lock('user:a'); cache.set('user:a',['private'])
-        cache.set('user:b',['other']); cache.set('user:c',['new'])
-        self.assertEqual(len(cache._slots),2)
-        self.assertIs(cache.lock('user:a'),lock)
-        self.assertIsNone(cache.get('user:a')[0])
+    def test_home_cache_is_bounded_and_evicts_private_data(self):
+        from feed_cache import FeedCache
+        cache = FeedCache(maxsize=2, force_after=30)
+        for account in ('user:a', 'user:b', 'user:c'):
+            self.assertEqual(cache.read(account, None, lambda: [account]), ([account], False))
+        self.assertEqual(len(cache._entries), 2)
+        self.assertEqual(cache.read('user:a', None, lambda: ['new']), (['new'], False))

@@ -60,6 +60,7 @@
 <script>
   window.APP_VERSION = "{{ asset_v }}";
   window.OPEN_JAM_ON_LOAD = {{ ((jam_guest|default(false)) or request.args.get("jam") == "1")|tojson }};
+  window.BROWSER_SCOPE = {{ browser_scope|default('')|tojson }};
   window.JAM_GUEST = {% if jam_guest %}true{% else %}false{% endif %};
   window.REMOTE_USERNAME = "{{ remote_username }}";
   window.IS_AUTHENTICATED = {% if is_authenticated %}true{% else %}false{% endif %};

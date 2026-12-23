@@ -416,13 +416,47 @@ class Attributes:
         playlist = Attributes.get_playlist(handler_input)
         shuffle = playback_setting['shuffle']
 
-        if shuffle:
-            shuffled_play_order = Attributes.shuffle_order(handler_input)
-            playback_info['play_order'] = shuffled_play_order
-            shuffled_index_adjusted_play_order = Attributes.rotate_to_match_index(handler_input)
-            playback_info["play_order"] = shuffled_index_adjusted_play_order
-        else:
-            playback_info["play_order"] = [l for l in range(0, len(playlist))]
+        old = playback_info.get('play_order') or []
+        index = int(playback_info.get('index') or 0)
+        current = int(old[index]) if 0 <= index < len(old) else index
+        order = Attributes.shuffle_order(handler_input) if shuffle else list(range(len(playlist)))
+        if current in order:
+            if shuffle and 0 <= index < len(order):
+                # Keep the exact occurrence, including when two songs share a video ID.
+                offset = order.index(current) - index
+                order = order[offset:] + order[:offset]
+            playback_info['index'] = order.index(current)
+        playback_info['play_order'] = order
+
+    @staticmethod
+    def change_shuffle(handler_input, enabled):
+        """Commit a permutation only if the Echo still owns this exact queue."""
+        info = Attributes.get_playback_info(handler_input)
+        settings = Attributes.get_playback_setting(handler_input)
+        playlist = Attributes.get_playlist(handler_input)
+        old = list(info.get('play_order') or [])
+        index = int(info.get('index') or 0)
+        token = info.get('current_token')
+        if (not token or not 0 <= index < len(old) or
+                sorted(old) != list(range(len(playlist)))):
+            return False
+        if bool(settings.get('shuffle')) == enabled:
+            return True
+        old_setting = settings.get('shuffle', False)
+        committed = False
+        try:
+            settings['shuffle'] = enabled
+            Attributes.set_play_order(handler_input)
+            positions = {track: i for i, track in enumerate(old)}
+            result = _notify_server(handler_input, 'shuffle', token=token,
+                before=[playlist[i].video_id for i in old], queue_index=index,
+                permutation=[positions[i] for i in info['play_order']])
+            committed = bool(result and result.get('shuffle_applied') is True)
+            return committed
+        finally:
+            if not committed:
+                settings['shuffle'] = old_setting
+                info.update(index=index, play_order=old)
 
     @staticmethod
     def get_from_saved_playlists(handler_input: HandlerInput, playlist_name: str) -> player_models.Playlist:
@@ -506,18 +540,6 @@ class Attributes:
         return play_order
     
     @staticmethod
-    def rotate_to_match_index(handler_input: HandlerInput) -> List[int]:
-        playback_info = Attributes.get_playback_info(handler_input)
-        play_order = playback_info['play_order']
-        current_index = playback_info['index']
-        try:
-            diff = play_order.index(current_index)-current_index
-        except ValueError:
-            # Stale index (playlist changed underneath); skip the rotation.
-            return play_order
-        return play_order[diff:]+play_order[:diff]
-    
-    @staticmethod
     def match_playlist_name(handler_input: HandlerInput, playlist_name: str, match_similarity: float = 0.7) -> str:
         if not playlist_name: return None
         user_attr = Attributes.get_user_attributes(handler_input)
@@ -560,6 +582,12 @@ class Attributes:
         playlist = Attributes.get_playlist(handler_input)
         play_order = Attributes.get_play_order(handler_input)
         playlist_tokens = [i.video_id for i in playlist]
+        info = Attributes.get_playback_info(handler_input)
+        current = info.get('index', -1)
+        if (token and token == info.get('current_token') and 0 <= current < len(play_order)
+                and 0 <= play_order[current] < len(playlist_tokens)
+                and playlist_tokens[play_order[current]] == video_id):
+            return current
         # Composite tokens carry the logical index, which disambiguates a
         # repeated video_id from an earlier occurrence. Trust it only while it
         # still points at the same video (a sliding-window trim can shift the
@@ -821,8 +849,7 @@ class Api:
 
     @staticmethod
     def like_song(handler_input: HandlerInput, metadata: player_models.Metadata) -> Tuple[Optional[Dict], Optional[Exception]]:
-        """Add a track to the web remote's Liked Songs playlist. Returns the
-        server's {'ok': ..., 'already_liked': ...} payload."""
+        """Like the track in the account library or its disconnected local store."""
         params = {
             'video_id': metadata.video_id,
             'title': metadata.title or '',

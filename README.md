@@ -24,7 +24,9 @@ Updated 2026-11-21. Backend changes are identified by commit/date; Android has i
 
 The Docker image enables the persistent YouTube.js YTMUSIC resolver in [flask-server/youtube-stream](flask-server/youtube-stream). It initializes its player/session in the background, coalesces bounded URL lookups and relays upstream bytes immediately. Metadata and the short-lived signed-URL cache are different from downloaded audio.
 
-**There is no persistent multi-song server audio cache.** Only received bytes of the current track can be retained in one anonymous temporary file. Confirmed next-track playback replaces it; same-song resume/handoff keeps it; URL warmup and Echo next-song prebuffering do not evict the song still playing. The 64 MiB limit is a per-current-track safety ceiling, not a retained-library budget. Explicit downloads stream to the client.
+**There is no persistent multi-song server audio cache.** On the progressive path, received bytes of the current track can be retained in one anonymous temporary file. Confirmed next-track playback replaces it; same-song resume/handoff keeps it; URL warmup and Echo next-song prebuffering do not evict the song still playing. The 64 MiB limit is a per-current-track safety ceiling, not a retained-library budget. Explicit downloads stream to the client.
+
+Echo HLS preparation is separate. With FFmpeg available, a warmup job may copy a complete AAC input (up to 12 MiB) to temporary storage and remux it into segments. The default in-memory cache holds up to six entries of up to 16 MiB each for 20 minutes, subject to active delivery protection. Allow additional disk and memory for concurrent jobs.
 
 The Android app independently maintains temporary current/next-five audio and persistent user downloads. Removing server song storage did not remove phone offline playback, account metadata, artwork, URL preparation or the browser's media buffer. See [Streaming audio](docs/STREAMING_AUDIO.md).
 
@@ -87,12 +89,16 @@ The old persistent audio-cache volume is no longer mounted. Do not remove data/a
 
 ## Setup
 
+Choose the account mode before setup. The example uses `MULTI_USER_ENABLED=0` for the legacy single-owner login. For signup, password recovery and the multi-user admin panel, use `MULTI_USER_ENABLED=1` and provision the account database, encryption key and mail settings as described in [the multi-user runbook](docs/multi-user/PRODUCTION.md). Verify the login page and, in multi-user mode, the signup and verification flow before inviting users.
+
 1. Clone this repository and review [SETUP-DOCKER.md](SETUP-DOCKER.md), applying the current network layout above. Docker Compose supports the optional `.env` file; `YT_BROWSER_CONTROL_TOKEN` is required by the checked-in configuration.
 2. Configure your HTTPS origin and private credentials in `.env`. Generate independent random values rather than using the placeholders below.
 3. Provision `cookies.txt` for the bind mount. It can be an empty file for an anonymous attempt; authenticated/restricted playback may require a valid export. Account browsing and audio cookies are separate credentials.
 4. Start the prerequisite network/VPN container for this topology, then build/start the application services.
 5. Sign in to the Web Remote, connect YouTube Music through its protected browser flow, and connect Amazon when Echo remote controls are enabled for your account. Private-skill voice playback verifies that Alexa uses the Amazon account connected in your user panel. Use that Amazon account for the private skill’s Developer Console and Echo; your Music Box email can differ.
-6. Deploy the custom skill using [lambda](lambda) and the locale-specific [interaction models](skill-package/interactionModels/custom). For multi-user hosting, configure only MUSICBOX_SERVER_URL, MUSICBOX_ACCOUNT_ID and MUSICBOX_ALEXA_TOKEN in the deployed skill. An administrator grants access and issues that account's token; see [private skill setup](docs/multi-user/PRIVATE-SKILL-ACCESS-2026-11-11.md). Copy the placeholder [environment template](lambda/.env.example) to a private `.env` beside the deployed `data.py` and fill in those settings. The skill loads `.env` automatically; keep the filled file out of the public repository.
+6. For a personal skill, follow [private skill setup](alexa-private-skill/README.md) and use the matching [ZIP](alexa-private-skill/musicbox-private-skill.zip). Set `MUSICBOX_SERVER_URL`, `MUSICBOX_ACCOUNT_ID` and `MUSICBOX_ALEXA_TOKEN` in the deployed Lambda. Keep the filled file private. For the hosted runtime, use [lambda](lambda) and the corresponding [interaction models](skill-package/interactionModels/custom). The default invocation is **music box** across all five locales. Match `SKILL_INVOCATION_NAME` if you customize it.
+
+Example private package checks use `python scripts/package-private-skill.py --check` and `python -m pytest scripts/tests/test_private_package.py`. Regenerate after editing the standalone files by running the packaging script without `--check`.
 
 Example `.env` keys:
 
@@ -178,10 +184,12 @@ Key endpoint families:
 | `/alexa/play/`, `/alexa/play_queue/`, `/alexa/command/`, `/alexa/seek/` POST | Remote playback intents. Commands may be staged before device confirmation. |
 | `/alexa/queue_add/`, `/alexa/queue_remove/`, `/alexa/queue_reorder/`, `/alexa/shuffle_queue/` POST | Authoritative queue mutations. |
 | `/alexa/now_playing/` GET | Current state, normalized position anchor and changed queue metadata. |
-| `/alexa/state_event/` POST | Skill started/stopped/finished/failed events with token/time fencing. |
+| `/alexa/state_event/` POST | Skill playback events with token and time checks. Shuffle changes require a valid occurrence order and a server acknowledgment. |
 | `/next_track/`, `/armed_play/` GET | Live successor decisions and exact armed play/seek retrieval by the skill. |
 | `/api/library/…`, `/api/artist/…`, `/alexa/search/`, `/alexa/suggest/` | Catalog/account browsing, metadata and pagination. |
-| `/history/`, `/history/<video_id>` | Listening-history reads/removal. |
+| `/api/home/`, `/api/jam/home/` | Home shelves for the current account or anonymous public Jam discovery. A `stale` result can be shown while a background refresh runs. |
+| `/recommendations/` | Account-scoped radio mix with a charts fallback. Forced refreshes within one minute reuse the same mix. If no mix is available within two seconds, the server returns 503 with `Retry-After`. |
+| `/history/`, `/history/<video_id>` | Read ordered listens with provider labels. DELETE one occurrence with its returned `history_id` in JSON. A missing ID, a stale selection or unconfirmed removal returns an error. Bulk removal is unavailable. |
 | `/status`, `/api/status/…` | Owner-only resource, streaming, cookie, request, journal and error diagnostics. |
 
 See [architecture](ARCHITECTURE.md) for token/revision invariants and [Alexa queue reconciliation](docs/alexa-queue-reconciliation.md) for the buffered-decision protocol. Web collection controls intentionally include the PR #47/#49 rollbacks; merged historical UI experiments are not all current behavior.

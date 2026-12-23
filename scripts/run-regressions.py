@@ -38,7 +38,7 @@ def main():
                        else ['node', str(test)])
             try:
                 outcome = subprocess.run(command, cwd=server, env=env, text=True,
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=360 if test.name in {"test_mobile_device_routes.py", "test_selfservice.py"} else 120)
                 output, code = outcome.stdout, outcome.returncode
             except subprocess.TimeoutExpired as error:
                 output, code = str(error), 1

@@ -44,6 +44,7 @@
     }
     if (_sessionExpired) return new Error('Session expired');
     _sessionExpired = true;
+    if (window.clearPrivateBrowserState) window.clearPrivateBrowserState();
     if (window.toast) window.toast('Session expired - please log in again.', 'error');
     // Deliberately do not auto-redirect. This request may be one of several
     // startup calls, and a missing Secure cookie on HTTP would otherwise make

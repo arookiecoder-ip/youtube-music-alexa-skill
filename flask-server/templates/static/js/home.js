@@ -249,31 +249,28 @@
 
     showHomeSkeleton(true);
     try {
-      // Use existing window.api logic which returns json, but we need to pass signal if it supported it.
-      // Since window.api uses fetch, we'll just use window.api and check signal.aborted later
-      const data = await window.api(window.JAM_GUEST
-        ? '/api/jam/home/'
-        : '/api/home/?refresh=1&filter=all');
-      if (signal.aborted) return;
-
-      if (data && data.schemaVersion === 2) {
-          homeFeedData = data;
-      } else {
-          homeFeedData = null;
+      const path = window.JAM_GUEST ? '/api/jam/home/' : '/api/home/?refresh=1&filter=all';
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        const data = await window.api(path, undefined, {signal});
+        if (signal.aborted || !state._loggedIn) return;
+        if (data?.schemaVersion !== 2) throw new Error('Invalid Home feed');
+        if (data.shelves?.length || !homeFeedData?.shelves?.length) homeFeedData = data;
+        state._homeLoaded = true;
+        if (!data?.stale || attempt === 3) {
+          if (data.stale || data !== homeFeedData) homeFeedData = {...homeFeedData, stale: false, partial: true};
+          renderHomeFeed();
+          return;
+        }
+        if (!attempt && homeFeedData.shelves?.length) renderHomeFeed();
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (signal.aborted || !state._loggedIn) return;
       }
-      state._homeLoaded = true;
-      renderHomeFeed();
     } catch (e) {
       if (signal.aborted) return;
       console.error('Failed to load home feed', e);
-      homeFeedData = null;
-      const container = document.getElementById('home-rows');
-      if (container) {
-        container.innerHTML = '';
-        container.hidden = true;
-      }
-      showHomeSkeleton(false);
-      if (section) section.hidden = true;
+      if (homeFeedData) homeFeedData = {...homeFeedData, stale: false, partial: true};
+      state._homeLoaded = true;
+      renderHomeFeed();
     } finally {
       state._homeLoading = false;
     }

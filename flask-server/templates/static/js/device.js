@@ -39,11 +39,7 @@
     const result = await api('/logout/', everywhere ? { everywhere: true } : {});
     if (result.ok !== true) throw new Error('Could not sign out. Try again.');
     if (window.stopSSE) window.stopSSE();
-    try {
-      localStorage.removeItem(window.CACHE_DEVICES_KEY || 'cachedDevices');
-      localStorage.removeItem(window.CACHE_NP_KEY || 'cachedNowPlaying');
-    } catch (_) {}
-    try { await caches.delete('mb-pages-v1'); } catch (_) {}
+    if (window.clearPrivateBrowserState) await window.clearPrivateBrowserState();
     window.location.replace('/login/');
   }
 
@@ -138,7 +134,7 @@
     if (document.body.dataset.alexaEnabled === 'false') return;
     const showStatusToast = !!refresh;
     if (showStatusToast) toast('Loading devices...');
-    const prevSerial = deviceEl.value || localStorage.getItem('selectedSerial') || '';
+    const prevSerial = deviceEl.value || (window.SERIAL_KEY && localStorage.getItem(window.SERIAL_KEY)) || '';
     deviceEl.innerHTML = '<option value="">Loading...</option>';
     try {
       const data = await api('/alexa/devices/' + (refresh ? '?refresh=1' : ''));
@@ -280,7 +276,7 @@
       deviceEl.appendChild(o);
     }
     if (!window.JAM_GUEST) {
-      try { localStorage.setItem(window.CACHE_DEVICES_KEY || 'cachedDevices', JSON.stringify(devices)); } catch (_) {}
+      try { if (window.CACHE_DEVICES_KEY) localStorage.setItem(window.CACHE_DEVICES_KEY, JSON.stringify(devices)); } catch (_) {}
     }
     if (preferSerial && [...deviceEl.options].some(o => o.value === preferSerial)) deviceEl.value = preferSerial;
     if (deviceEl.value && !selectedDeviceOnline()) toast('Selected device is offline.', 'error');
@@ -315,7 +311,7 @@
       return;
     }
 
-    const savedSerial = localStorage.getItem('selectedSerial') || '';
+    const savedSerial = (window.SERIAL_KEY && localStorage.getItem(window.SERIAL_KEY)) || '';
     try {
       const data = await api('/alexa/init/' + (savedSerial ? '?serial=' + encodeURIComponent(savedSerial) : ''));
       if (data.alexa_access_enabled === false) {
@@ -641,9 +637,9 @@
         if (refreshDialog.returnValue !== 'replace' || !window.jamIsHost || !linkEl.value) return;
         refreshBtn.disabled = true;
         refreshBtn.setAttribute('aria-busy', 'true');
-        const deviceId = window.browserPlayback ? window.browserPlayback.id : '';
         try {
-          const jam = await api('/alexa/jam/start/', { device_id: deviceId });
+          const previous = new URL(linkEl.value, location.origin).pathname.split('/').pop();
+          const jam = await api('/alexa/jam/start/', { replace_invite: previous });
           renderJam({ ...jam, host: true });
           toast('Jam invite replaced', 'ok');
         } catch (error) {
