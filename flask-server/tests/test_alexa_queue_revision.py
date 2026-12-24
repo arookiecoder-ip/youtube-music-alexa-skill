@@ -38,6 +38,23 @@ class AlexaQueueRevisionTests(NextTrackBase):
         self.assertFalse(self.decision(validate=decision)['valid'])
         self.assertEqual(self.decision()['track']['video_id'], 'C')
 
+    def test_only_verified_current_receiver_can_request_bundled_stream(self):
+        env = {'musicbox.alexa_token_authorized': True, 'musicbox.alexa_binding': {'id':1}}
+        def lookup(overrides, extra=''):
+            with server.app.test_request_context(
+                    '/next_track/?after=A&protocol=2&token=0|A|attempt&include_stream=1' + extra,
+                    environ_overrides=overrides):
+                return server.app.make_response(server.app.view_functions['next_track']())
+        with mock.patch.object(server.Supporting, 'get_stream', return_value={'audio_url':'https://example.org/audio'}) as mint:
+            self.assertNotIn('stream', lookup({}).json)
+            result = lookup(env)
+            self.assertTrue(result.cache_control.no_store)
+            self.assertEqual(result.json['stream']['audio_url'], 'https://example.org/audio')
+            self.assertNotIn('stream', lookup(env, '&validate=' + result.json['decision_id']).json)
+            server._now_playing['playing'] = False
+            self.assertNotIn('stream', lookup(env).json)
+            mint.assert_awaited_once_with('B')
+
     def test_lyrics_boundary_requires_delivery_and_current_queue_intent(self):
         self.decision()
         server._now_playing.update(playback_processing=False, title='First', artist='Artist', thumbnail='')

@@ -3877,7 +3877,8 @@ def _prewarm_queue_audio(queue, current_index=0, limit=4):
             break
         video_id = queue[(current_index + offset) % len(queue)].get('video_id', '')
         if _valid_video_id(video_id):
-            _ensure_audio_ready_for_play(video_id, generation=generation, prefetch=True)
+            _ensure_audio_ready_for_play(video_id, generation=generation, prefetch=True,
+                                         validate_next=(offset == 1))
             if (offset == 1 and current_index + 1 < len(queue) and _YOUTUBE_STREAMING_ENABLED
                     and _echo_hls.enabled and _multiuser_layer is not None
                     and _playback_output.snapshot()['playback_output'] == 'alexa'):
@@ -3899,8 +3900,8 @@ def _audio_job_key(video_id):
     return (_current_identity(), video_id)
 
 
-def _ensure_audio_ready_for_play(video_id, wait=False, generation=None, prefetch=False):
-    """Prepare a playable URL without downloading or replacing current audio."""
+def _ensure_audio_ready_for_play(video_id, wait=False, generation=None, prefetch=False, validate_next=False):
+    """Prepare a URL and optionally verify the immediate next track."""
     if not _valid_video_id(video_id):
         return False
     if prefetch and _ytdlp_rate_limited():
@@ -3909,7 +3910,8 @@ def _ensure_audio_ready_for_play(video_id, wait=False, generation=None, prefetch
     def prepare_url():
         if not _generation_superseded(generation):
             try:
-                return _youtube_stream_for(identity).prepare_playback(video_id)
+                stream = _youtube_stream_for(identity)
+                return stream.prepare_next(video_id) if validate_next else stream.prepare_playback(video_id)
             except StreamError:
                 return None
     if wait:

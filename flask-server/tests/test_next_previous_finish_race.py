@@ -181,7 +181,7 @@ class _BaseScenario(unittest.TestCase):
                     self._record_download)
         self._patch(server, '_ensure_audio_ready_for_play',
                     lambda video_id, wait=False, generation=None,
-                    prefetch=False: self._record_download(video_id))
+                    prefetch=False, validate_next=False: self._record_download(video_id))
         # Make `_schedule_play_dispatch` fire synchronously instead of
         # waiting PLAY_DISPATCH_DEBOUNCE (0.7s) -- the test assertion needs
         # to observe the dispatch in the same turn as the click.
@@ -591,7 +591,9 @@ class NextClickUsesGenerationTrackedPrewarm(_BaseScenario):
         # threaded through; the legacy code passes none).
         prewarm_kwargs = []
 
-        def spy(video_id, wait=False, generation=None, prefetch=False):
+        def spy(video_id, wait=False, generation=None, prefetch=False, validate_next=False):
+            if prefetch:
+                return None  # Only count foreground requests for the clicked song.
             prewarm_kwargs.append({
                 'video_id': video_id,
                 'generation': generation,

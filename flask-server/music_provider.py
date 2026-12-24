@@ -694,7 +694,9 @@ def build_music_provider(runtime):
                     cap = runtime._multiuser_layer.alexa_identity.stream_token(user_id, video_id, binding=binding,
                                                                      control_revision=revision)
                     url = f"{base}/proxy/?video_id={video_id}&cap={quote(cap)}"
-                    if runtime._echo_hls.get(runtime._audio_job_key(video_id), pin=True):
+                    # A manual selection or resume needs a seekable response even
+                    # if an earlier enqueue warmed HLS for the same song.
+                    if revision is None and runtime._echo_hls.get(runtime._audio_job_key(video_id), pin=True):
                         url += '&hls=audio.m3u8'
                     return {'audio_url': url}
                 key_param = f"&key={runtime.API_KEY}" if runtime.API_KEY else ""

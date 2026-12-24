@@ -637,10 +637,10 @@ class Api:
         url = f"{api_url}/{path}/?{query}"
         started = time.monotonic()
         try:
-            control = path in ('armed_play', 'next_track', 'api/alexa/identity')
+            control = path in ('armed_play', 'next_track', 'get_stream', 'api/alexa/identity')
             retries = False if control else None
             timeout = 3.0 if control else 25.0
-            if path == 'next_track':
+            if path in ('next_track', 'get_stream'):
                 # A dropped keep-alive connection can lose the only enqueue callback.
                 retries = urllib3.Retry(total=1, redirect=0, status=0, respect_retry_after_header=False)
                 timeout = 1.5
@@ -794,6 +794,7 @@ class Api:
         wrap / extension logic."""
         if not after_video_id:
             return None, None
+        handler_input.request_envelope._musicbox_next_stream = None
         Attributes.get_playback_info(handler_input).pop('next_decision', None)
         token = Attributes.get_playback_info(handler_input).get('current_token') or ''
         params = {'after': after_video_id, 'protocol': '2', 'token': token,
@@ -801,6 +802,7 @@ class Api:
         request = getattr(handler_input.request_envelope, 'request', None)
         if (getattr(request, 'object_type', None) == 'AudioPlayer.PlaybackNearlyFinished'
                 and token and getattr(request, 'token', None) == token):
+            params['include_stream'] = '1'
             timestamp = getattr(request, 'timestamp', None)
             offset = getattr(request, 'offset_in_milliseconds', None)
             if timestamp is not None and offset is not None:
@@ -815,6 +817,12 @@ class Api:
             track = (response_json or {}).get('track')
             if not track or not track.get('video_id'):
                 return None, None
+            url = (response_json.get('stream') or {}).get('audio_url')
+            if (response_json.get('permitted') and response_json.get('decision_id')
+                    and isinstance(url, str) and url.startswith('https://')):
+                # Signed URLs live on the invocation only, never in persisted queue state.
+                handler_input.request_envelope._musicbox_next_stream = (
+                    track['video_id'], response_json['decision_id'], url)
             return from_dict(player_models.Metadata, track), None
         except Exception:
             logger.exception('next_track returned unexpected shape')
@@ -1197,7 +1205,12 @@ class Controller:
             enqueue_video_id = enqueue_metadata.video_id
             saved_stream = {key: playback_info.get(key) for key in ('stream_url', 'stream_url_video_id')}
             try:
-                enqueue_stream, error = Api.get_stream(handler_input, enqueue_video_id)
+                bundled = getattr(handler_input.request_envelope, '_musicbox_next_stream', None)
+                decision_id = (playback_info.get('next_decision') or {}).get('decision_id')
+                if bundled and bundled[:2] == (enqueue_video_id, decision_id):
+                    enqueue_stream, error = player_models.Stream(bundled[2]), None
+                else:
+                    enqueue_stream, error = Api.get_stream(handler_input, enqueue_video_id)
             finally:
                 playback_info.update(saved_stream)
             if error:

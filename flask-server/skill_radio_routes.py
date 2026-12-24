@@ -3,6 +3,7 @@
 from datetime import datetime
 from flask import jsonify
 from flask import request
+import asyncio
 import hashlib
 import json
 import sys
@@ -82,6 +83,14 @@ def register_skill_radio_routes(app, runtime):
                     response['track'] = None
         if clock_corrected:
             runtime._notify_sse()
+        # Only the authenticated receiver can obtain its permitted successor.
+        # Bundling avoids another round trip during PlaybackNearlyFinished.
+        if (strict and permitted and response['track'] and not request.args.get('validate')
+                and request.args.get('include_stream') == '1'
+                and request.environ.get('musicbox.alexa_token_authorized')
+                and request.environ.get('musicbox.alexa_binding')):
+            response['stream'] = asyncio.run(runtime.Supporting.get_stream(response['track']['video_id']))
+            return jsonify(response), 200, {'Cache-Control': 'private, no-store'}
         return jsonify(response)
 
     @app.route("/get_radio/", methods=["GET"])
