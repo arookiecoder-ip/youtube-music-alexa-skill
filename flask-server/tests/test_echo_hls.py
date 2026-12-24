@@ -145,7 +145,7 @@ def test_playlist_reload_preserves_delivery_only_for_same_playback(change):
                                              environ_overrides={'musicbox.echo_capability': True}):
             return server.proxy_stream().get_data()
 
-    with (patch.object(server, '_echo_hls', cache), patch.object(server, '_prefetched_next', None),
+    with (patch.object(server, '_echo_hls', cache), patch.object(server._playback_revision_state, 'prefetched_next', None),
           patch.object(server, '_multiuser_layer', None),
           patch.object(server._playback_output, 'snapshot', return_value=output),
           patch.object(server._playback_output, 'wait_released'),
@@ -158,10 +158,10 @@ def test_playlist_reload_preserves_delivery_only_for_same_playback(change):
             {'0.ts': b'first', '1.ts': b'second'}, time.monotonic()+90)
         fetch(url)
         fetch(url + '&segment=0.ts', 'HEAD')
-        assert not server._prefetched_next['delivered']
+        assert not server._playback_revision_state.prefetched_next['delivered']
         assert fetch(url + '&segment=0.ts') == b'first'
-        assert server._prefetched_next['delivered']
-        delivered_at = server._prefetched_next['at']
+        assert server._playback_revision_state.prefetched_next['delivered']
+        delivered_at = server._playback_revision_state.prefetched_next['at']
         if change == 'capability':
             url = url.replace('cap=signed', 'cap=reissued')
         elif change == 'intent':
@@ -172,9 +172,9 @@ def test_playlist_reload_preserves_delivery_only_for_same_playback(change):
             server._now_playing['alexa_token'] = 'replay'
         fetch(url)
         if change != 'reload':
-            assert not server._prefetched_next['delivered']
+            assert not server._playback_revision_state.prefetched_next['delivered']
             return
-        assert server._prefetched_next['at'] == delivered_at
+        assert server._playback_revision_state.prefetched_next['at'] == delivered_at
         assert fetch(url + '&segment=1.ts') == b'second'
         assert server._now_playing['video_id'] == current
         server._now_playing.update(playing=False, _alexa_finished_token='attempt')

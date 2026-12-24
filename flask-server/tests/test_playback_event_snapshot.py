@@ -1,6 +1,5 @@
 """Execute the production route with isolated auth and playback dependencies."""
-import ast
-from pathlib import Path
+from feature_support import Runtime
 import threading
 from unittest.mock import Mock
 from flask import Flask, request, jsonify
@@ -16,10 +15,8 @@ def setup(logged_in=True):
         _logged_in=Mock(return_value=logged_in), _effective_serial=lambda value: value,
         _np_lock=threading.Lock(), _np_snapshot=lambda *args, **kwargs: dict(state),
         playback_events=PlaybackEvents())
-    path = Path(__file__).resolve().parents[1] / 'server.py'
-    function = next(node for node in ast.parse(path.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name == 'playback_event_snapshot')
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), namespace)
+    from now_playing_routes import register_now_playing_routes
+    register_now_playing_routes(app, Runtime(namespace))
     return app.test_client(), state
 
 

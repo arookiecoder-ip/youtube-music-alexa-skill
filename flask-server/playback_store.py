@@ -31,6 +31,41 @@ def stable_queue_entries(queue, previous=None):
     return result
 
 
+class PlaybackRevisions:
+    """Volatile queue, cancellation and Echo evidence for one identity.
+
+    Queue writers replace the list under the player lock. Keeping the previous
+    list alive makes identity comparison safe and preserves duplicate entries.
+    Downloads can check cancellation without acquiring that same player lock.
+    """
+
+    def __init__(self):
+        self._queue = None
+        self._version = 0
+        self._generation = 0
+        self._generation_lock = threading.Lock()
+        self.prefetched_next = None
+        self.last_reposition_at = 0.0
+
+    def queue_version(self, queue):
+        """Observe a queue under its player's lock. Unchanged reads are O(1)."""
+        if queue is not self._queue:
+            if isinstance(queue, list):
+                queue[:] = stable_queue_entries(queue, self._queue)
+            self._queue = queue
+            self._version += 1
+        return self._version
+
+    def generation(self):
+        with self._generation_lock:
+            return self._generation
+
+    def advance(self):
+        with self._generation_lock:
+            self._generation += 1
+            return self._generation
+
+
 class PlaybackStore:
     """One durable snapshot per playback identity.
 

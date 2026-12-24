@@ -1,9 +1,8 @@
 """Exercise actual device routes with physical Echo/audio extraction stubbed."""
-import ast
+from feature_support import Runtime, bind_core
 import contextvars
 import json
 import threading
-from pathlib import Path
 from unittest.mock import Mock
 from test_output_routes import OutputRoutesTests
 from test_app_queue import A, B, track
@@ -60,10 +59,11 @@ class MobileDeviceRoutesTests(OutputRoutesTests):
                               _current_identity=lambda: 'owner',
                               _jam_guest=lambda: False,
                               _PLAYER_IDENTITY=contextvars.ContextVar('player_identity', default='owner'))
-        path = Path(__file__).resolve().parents[1] / 'server.py'
-        nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)
-                 and n.name in ('app_mobile_devices', '_finish_browser_close', '_mobile_handoff_snapshot', '_pause_echo_for_mobile', '_reconcile_mobile_output', 'route_mobile_web_controls', '_delayed')]
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), self.namespace)
+        from mobile_routes import register_mobile_routes
+        bind_core(self.namespace, '_delayed')
+        runtime = Runtime(self.namespace)
+        (runtime._pause_echo_for_mobile, runtime._finish_browser_close,
+         runtime._reconcile_mobile_output, runtime._mobile_handoff_snapshot) = register_mobile_routes(self.app, runtime)
 
     def device(self, action, owner='phone-one', **extra):
         response = self.client.post('/api/app/devices/', json={'action': action,

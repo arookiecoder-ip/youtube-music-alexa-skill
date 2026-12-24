@@ -1,314 +1,143 @@
-"""Mutation harness: revert each fix in a scratch copy of server.py and confirm
-the new test suite fails. A test that passes against the *unfixed* code proves
-nothing, so every fix gets an explicit "this test would have caught it" check.
+"""Check that real playback regressions fail against deliberately broken code.
 
-Usage: ../../.venv/bin/python3 flask-server/tests/mutation_check.py
+Run with the project's Python environment. Each provider fixture runs in its
+own process. Mutate a temporary source tree only, never the running checkout.
 """
+import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from xml.etree import ElementTree
 
-HERE = Path(__file__).resolve().parent
-SERVER = HERE.parent / "server.py"
-TESTS = HERE / "test_download_backpressure.py"
-PYTHON = str(HERE.parent.parent / ".venv" / "bin" / "python3")
 
-# (label, old_snippet, new_snippet, test selector expected to fail)
+ROOT = Path(__file__).resolve().parents[1]
+DISPATCH = "download_backpressure"
+# Source module, unique edit, regression module, test name or pytest selector.
+# The old downloader and its semaphore have been replaced by AudioJobs and
+# the streaming relay. Exercise the active code paths for these contracts.
 MUTATIONS = [
-    (
-        "Fix 4a: 429 no longer excluded from permanent-unavailability",
-        "    if _rate_limit_warning_present(stderr):\n"
-        "        return False\n"
-        "    return any(err in stderr for err in _VIDEO_UNAVAILABLE_ERRORS)",
-        "    return any(err in stderr for err in _VIDEO_UNAVAILABLE_ERRORS)",
-        "RateLimitClassification or EnsureDownloadedRateLimit",
-    ),
-    (
-        "Fix 4b: fatal 429 no longer aborts the remaining client fallbacks",
-        "                        if _is_rate_limited_error(stderr):\n"
-        "                            logger.warning(\n"
-        "                                \"yt-dlp: aborting remaining client fallbacks for %s \"",
-        "                        if False:\n"
-        "                            logger.warning(\n"
-        "                                \"yt-dlp: aborting remaining client fallbacks for %s \"",
-        "EnsureDownloadedRateLimit",
-    ),
-    (
-        "Fix 4e: recoverable 429 warning treated as fatal again (truncates fallbacks)",
-        "    for line in stderr.splitlines():\n"
-        "        stripped = line.strip()\n"
-        "        if not stripped.startswith('ERROR'):\n"
-        "            continue\n"
-        "        if any(err in stripped for err in _RATE_LIMIT_ERRORS):\n"
-        "            return True\n"
-        "    return False",
-        "    return any(err in stderr for err in _RATE_LIMIT_ERRORS)",
-        "RateLimitClassification or EnsureDownloadedRateLimit",
-    ),
-    (
-        "Fix 6: warm cache hit goes back through the download semaphore",
-        "    path = Supporting.cached_audio_path(video_id)\n"
-        "    if not path:\n"
-        "        # Raced with the cache sweep between the check above and here; fall back\n"
-        "        # to a real download.\n"
-        "        path = Supporting.ensure_downloaded(video_id)",
-        "    path = Supporting.ensure_downloaded(video_id)",
-        "WarmCacheNeverBlocks",
-    ),
-    (
-        "Fix 7: streams share the prewarm download budget again",
-        "    permit = _SemaphorePermit(_stream_semaphore)",
-        "    permit = _SemaphorePermit(_download_semaphore)",
-        "StreamBudgetIsSeparate",
-    ),
-    (
-        "Fix 4c: prefetch no longer suppressed before taking a permit",
-        "        if prefetch and _ytdlp_rate_limited():\n"
-        "            logger.info(\"yt-dlp: skipping prefetch of %s (rate-limit cooldown %.0fs)\",",
-        "        if False:\n"
-        "            logger.info(\"yt-dlp: skipping prefetch of %s (rate-limit cooldown %.0fs)\",",
-        "EnsureDownloadedRateLimit",
-    ),
-    (
-        "Fix 4d: queued prefetch no longer re-checks the cooldown after the semaphore",
-        "                if prefetch and _ytdlp_rate_limited():\n"
-        "                    logger.info(\"yt-dlp: dropping queued prefetch of %s (rate-limited)\",",
-        "                if False:\n"
-        "                    logger.info(\"yt-dlp: dropping queued prefetch of %s (rate-limited)\",",
-        "EnsureDownloadedRateLimit",
-    ),
-    (
-        "Fix 1a: track change no longer bumps the playback generation",
-        "    if track_changed:\n"
-        "        # Invalidate background download work started for the previous track:",
-        "    if False:\n"
-        "        # Invalidate background download work started for the previous track:",
-        "PlaybackGeneration or RapidClickScenario",
-    ),
-    (
-        "Fix 1b: queued download no longer re-checks generation after the semaphore",
-        "                if _generation_superseded(generation):\n"
-        "                    logger.info(\"yt-dlp: dropping queued download of %s, playback moved on\",",
-        "                if False:\n"
-        "                    logger.info(\"yt-dlp: dropping queued download of %s, playback moved on\",",
-        "PlaybackGeneration",
-    ),
-    (
-        "Fix 1c: prewarm no longer aborts when playback moves on",
-        "        if _generation_superseded(generation):\n"
-        "            logger.info(\"prewarm aborted: playback moved on after %d warm(s)\", warmed)\n"
-        "            break",
-        "        if _generation_superseded(generation):\n"
-        "            pass",
-        "PrewarmBackpressure",
-    ),
-    (
-        "Fix 5: prewarm no longer consults _download_backpressure()",
-        "        if not _download_backpressure():\n"
-        "            logger.info(\"prewarm aborted: download queue saturated (%d queued)\",\n"
-        "                        _download_queue_size())\n"
-        "            break",
-        "        if not _download_backpressure():\n"
-        "            pass",
-        "PrewarmBackpressure",
-    ),
-    (
-        "Fix 3a: concurrent /proxy/ requests for one id no longer deduplicated",
-        "    with _stream_inflight_lock:\n"
-        "        if video_id in _stream_inflight:\n"
-        "            return False\n"
-        "        _stream_inflight[video_id] = time.time()\n"
-        "        return True",
-        "    with _stream_inflight_lock:\n"
-        "        _stream_inflight[video_id] = time.time()\n"
-        "        return True",
-        "StreamInflightRegistry",
-    ),
-    (
-        "Fix 3b: playback watchdog blind to streaming downloads again",
-        "    if _stream_is_inflight(video_id):\n"
-        "        return True\n"
-        "    with _locks_guard:\n"
-        "        lock = _download_locks.get(video_id)",
-        "    with _locks_guard:\n"
-        "        lock = _download_locks.get(video_id)",
-        "StreamInflightRegistry or RapidClickScenario",
-    ),
-    (
-        "Fix 2a: superseded streams no longer killed",
-        "        elif now - superseded_since >= _STREAM_SUPERSEDE_GRACE:\n"
-        "            logger.info(\"proxy: killing superseded stream of %s (playback moved on)\",\n"
-        "                        video_id)\n"
-        "            _kill_process(proc)\n"
-        "            return",
-        "        elif now - superseded_since >= _STREAM_SUPERSEDE_GRACE:\n"
-        "            pass",
-        "StreamSupersede",
-    ),
-    (
-        "Fix 2b: no hard cap on a single stream's lifetime",
-        "        if now >= hard_deadline:\n"
-        "            logger.warning(\"proxy: killing stream of %s after %.0fs hard cap\",\n"
-        "                           video_id, _STREAM_MAX_SECONDS)\n"
-        "            _kill_process(proc)\n"
-        "            return",
-        "        if now >= hard_deadline:\n"
-        "            pass",
-        "StreamSupersede",
-    ),
-    (
-        "Fix 2c: the Echo's legitimate next-track prefetch is treated as superseded",
-        "    prefetched = _prefetched_next or {}\n"
-        "    if prefetched.get('video_id') == video_id:\n"
-        "        return False\n"
-        "    return True",
-        "    return True",
-        "StreamSupersede",
-    ),
-    (
-        "Fix 3c: semaphore permit release is no longer idempotent",
-        "    def release(self):\n"
-        "        with self._lock:\n"
-        "            if not self._held:\n"
-        "                return\n"
-        "            self._held = False\n"
-        "        self._semaphore.release()",
-        "    def release(self):\n"
-        "        self._held = False\n"
-        "        self._semaphore.release()",
-        "SemaphorePermitRelease",
-    ),
-    (
-        "Fix 8: prefetch can occupy the whole download pool again (starves the click)",
-        "            if prefetch:\n"
-        "                # Cap prefetch below the pool size so the song the user is\n"
-        "                # waiting on always has permits available. Best-effort: if no\n"
-        "                # prefetch slot is free, drop this one instead of queueing.\n"
-        "                prefetch_slot = _SemaphorePermit(_prefetch_semaphore)",
-        "            if False:\n"
-        "                prefetch_slot = _SemaphorePermit(_prefetch_semaphore)",
-        "ForegroundDownloadPriority",
-    ),
-    (
-        "Fix 9: superseded rapid click still dispatches (Echo plays all 5 songs)",
-        "    _intent_seq = _play_intent_seq_arg(body)\n"
-        "    if not _claim_play_intent(_effective_serial(body.get(\"serial\")), _intent_seq):",
-        "    _intent_seq = _play_intent_seq_arg(body)\n"
-        "    if False:",
-        "PlayIntentClaim or PlayQueueSuperseded",
-    ),
-    (
-        "Fix 9b: claim accepts older sequences (burst ordering lost)",
-        "        if previous is not None and seq <= previous:\n"
-        "            return False",
-        "        if False:\n"
-        "            return False",
-        "PlayIntentClaim or PlayQueueSuperseded",
-    ),
-    (
-        "Fix 10: coalescing removed (both cancel AND the stale-timer token check)",
-        [
-            ("        previous = _PENDING_DISPATCH.get(key)\n"
-             "        if previous is not None:\n"
-             "            previous['timer'].cancel()",
-             "        previous = _PENDING_DISPATCH.get(key)\n"
-             "        if False:\n"
-             "            previous['timer'].cancel()"),
-            ("            if not pending or pending['token'] != token:\n"
-             "                return",
-             "            if not pending:\n"
-             "                return"),
-            ("            del _PENDING_DISPATCH[key]",
-             "            _PENDING_DISPATCH.pop(key, None)"),
-        ],
-        None,
-        "DispatchCoalescing",
-    ),
-    (
-        "Fix 10b: endpoint dispatches immediately instead of coalescing",
-        "    replaced = _schedule_play_dispatch(serial, video_id)",
-        "    replaced = _dispatch_play_with_retry(serial, video_id)",
-        "DispatchCoalescing",
-    ),
-    (
-        "Fix 11: in-flight trigger suppression removed (a trigger per click)",
-        "        if _trigger_in_flight(serial):",
-        "        if False:",
-        "DispatchCoalescing",
-    ),
-    (
-        "Fix 11b: armed_play no longer clears the in-flight marker (playback wedges)",
-        "    _clear_trigger_inflight(serial)\n"
-        "    return jsonify({'video_id': video_id, 'offset_ms': offset_ms})",
-        "    return jsonify({'video_id': video_id, 'offset_ms': offset_ms})",
-        "DispatchCoalescing",
-    ),
-    (
-        "Fix 11c: in-flight marker never expires (a dropped trigger blocks playback)",
-        "        if time.time() - sent_at > TRIGGER_INFLIGHT_TTL:\n"
-        "            del _TRIGGER_INFLIGHT[key]\n"
-        "            return False",
-        "        if False:\n"
-        "            del _TRIGGER_INFLIGHT[key]\n"
-        "            return False",
-        "DispatchCoalescing",
-    ),
+    ("server", "if _rate_limit_warning_present(stderr):", "if False:",
+     DISPATCH, "429_wording_is_not_permanent"),
+    ("server", "if not stripped.startswith('ERROR'):", "if False:",
+     DISPATCH, "only_an_error_line_429"),
+    ("server", "if track_changed:\n        # Invalidate URL preparation",
+     "if False:\n        # Invalidate URL preparation", DISPATCH, "track_change_bumps_generation"),
+    ("server", "return _current_playback_generation() != generation", "return False",
+     DISPATCH, "stale_generation_is_superseded"),
+    ("server", "seq <= previous", "seq < previous", DISPATCH, "a_repeated_sequence"),
+    ("queue_routes", "if not runtime._claim_play_intent(", "if False and not runtime._claim_play_intent(",
+     DISPATCH, "superseded_click_neither_dispatches"),
+    ("server", "if _trigger_in_flight(serial, max_age=TRIGGER_REUSE_WINDOW):", "if False:",
+     DISPATCH, "clicks_spaced_past_the_debounce"),
+    ("server", "if time.time() - sent_at > limit:", "if False:",
+     DISPATCH, "in_flight_marker_expires"),
+    ("server", "max_age=TRIGGER_REUSE_WINDOW", "max_age=None",
+     DISPATCH, "old_unserved_trigger_is_replaced"),
+    ("skill_identity_routes", "runtime._clear_trigger_inflight(serial)", "pass",
+     DISPATCH, "a_new_trigger_is_sent_once"),
+    ("queue_routes", "replaced = runtime._schedule_play_dispatch(serial, video_id)",
+     "replaced = runtime._dispatch_play_with_retry(serial, video_id, 0)",
+     DISPATCH, "endpoint_burst_sends_one_trigger"),
+    ("playback_confirmation", "if runtime._ytdlp_rate_limited():", "if False:",
+     DISPATCH, "resend_is_skipped_during_cooldown"),
+    ("playback_confirmation", "buffering_deadline = time.time() + runtime.PLAYBACK_BUFFERING_FEEDBACK_DELAY",
+     "buffering_deadline = deadline + 1", DISPATCH, "buffering_hint_is_emitted"),
+    ("playback_confirmation", "return runtime._audio_jobs.contains(runtime._audio_job_key(video_id))",
+     "return False", "audio_jobs", "repeated_prepare_calls"),
+    ("audio_jobs", "return old['future']", "return Future()", "audio_jobs", "duplicate_requests"),
+    ("audio_jobs", "IDENTITY.set(job['identity'])", "IDENTITY.set('owner')",
+     "audio_jobs", "job_runs_with_the_identity"),
+    ("audio_jobs", "len(self.jobs) >= self.capacity", "len(self.jobs) > self.capacity",
+     "audio_jobs", "saturation_rejects"),
+    ("audio_jobs", "old.update(prefetch=False, action=action)", "old.update(prefetch=False)",
+     "audio_jobs", "foreground_promotes"),
+    ("audio_jobs", "self.prefetch_active < self.prefetch_workers", "True",
+     "audio_jobs", "prefetch_leaves_worker"),
+    ("youtube_stream", "            self.release()\n", "            pass\n",
+     "youtube_stream", "first_bytes_and_close_uniterated"),
+    ("audio_routes", "runtime._playback_revision_state.prefetched_next['delivered'] = True",
+     "pass", "youtube_stream_routes", "next_prefetch_is_evidence"),
+    ("playback_store", "if queue is not self._queue:", "if True:",
+     "player_revisions", "alternating_users"),
+    ("server", "state = copy.deepcopy(_default_playback_state)", "state = dict(_default_playback_state)",
+     "player_revisions", "empty_players"),
+    ("server", "_player_registry, _playback_revisions, _playback_output_registry",
+     "_player_registry, _playback_output_registry", "player_revisions", "download_generation_seek"),
+    ("now_playing_routes", "snapshot.pop('queue', None)\n        return jsonify(",
+     "pass\n        return jsonify(", "player_revisions", "snapshot_releases_lock"),
+    ("queue_advance", "queue[index] = dict(item, thumbnail=thumb)", "item['thumbnail'] = thumb",
+     "playback_lock_contract", "thumbnail_backfill"),
+    ("queue_advance", "updated[index] = {**row, **fields}", "row.update(fields)",
+     "metadata_recovery", "late_metadata"),
+    ("catalog_clients", "if self._epochs.get(identity) is epoch:", "if True:",
+     "catalog_clients", "slow_account"),
+    ("catalog_clients", "if credential_stamp(path) != stamp[1]:", "if False:",
+     "catalog_clients", "replacing_credentials"),
 ]
 
 
+def check(directory, suite, selector, *, mutated):
+    with tempfile.TemporaryDirectory() as scratch:
+        state = Path(scratch)
+        report = state / "results.xml"
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(directory), str(directory / "tests"))),
+                   PYTHONDONTWRITEBYTECODE="1", DB_FILE=str(state / "state.db"),
+                   YOUTUBE_STREAMING="0", AUDIO_CACHE_DIR=str(state / "audio"),
+                   STATUS_JOURNAL_FILE=str(state / "status.db"), SECRET_KEY="mutation-test-only")
+        (state / "audio").mkdir()
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "-q", "-x", f"tests/test_{suite}.py",
+             "-k", selector, f"--junitxml={report}"], cwd=directory, env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        # Syntax errors, import failures, timeouts and empty selections cannot
+        # demonstrate that a regression assertion detected the mutation.
+        if report.exists():
+            cases = ElementTree.parse(report).findall(".//testcase")
+            failed = [case for case in cases if case.find("failure") is not None]
+            if (cases and not any(case.find("error") is not None or case.find("skipped") is not None
+                                  for case in cases) and proc.returncode == int(mutated)
+                    and bool(failed) == mutated):
+                return True
+        print(proc.stdout[-1100:])
+        return False
+
+
 def main():
-    original = SERVER.read_text()
-    failures = []
-    with tempfile.TemporaryDirectory() as tmp:
-        backup = Path(tmp) / "server.py.orig"
-        shutil.copy2(SERVER, backup)
-        try:
-            for label, old, new, selector in MUTATIONS:
-                # A mutation may need several coordinated edits when two
-                # independent mechanisms each enforce the same invariant
-                # (removing only one is masked by the other).
-                edits = old if isinstance(old, list) else [(old, new)]
-                mutated = original
-                bad_anchor = False
-                for edit_old, edit_new in edits:
-                    if mutated.count(edit_old) != 1:
-                        print(f"SKIP (anchor not unique: {mutated.count(edit_old)}): {label}")
-                        failures.append(label)
-                        bad_anchor = True
-                        break
-                    mutated = mutated.replace(edit_old, edit_new, 1)
-                if bad_anchor:
-                    continue
-                SERVER.write_text(mutated)
-                try:
-                    proc = subprocess.run(
-                        [PYTHON, "-m", "pytest", str(TESTS), "-x", "-q", "-k", selector],
-                        cwd=HERE, capture_output=True, text=True, timeout=180)
-                except subprocess.TimeoutExpired:
-                    # A hang detects the mutation, but a suite that deadlocks
-                    # instead of failing is a bad suite: flag it loudly.
-                    print(f"HUNG    {label}\n"
-                          f"         -> test suite deadlocked; make this "
-                          f"mutation fail fast instead")
-                    failures.append(f"{label} (hang, not a clean failure)")
-                    continue
-                caught = proc.returncode != 0
-                status = "CAUGHT " if caught else "MISSED "
-                tail = [ln for ln in proc.stdout.strip().splitlines() if ln][-1:]
-                print(f"{status} {label}\n         -> {tail[0] if tail else ''}")
-                if not caught:
-                    failures.append(label)
-        finally:
-            shutil.copy2(backup, SERVER)
-    restored = SERVER.read_text() == original
-    print(f"\nserver.py restored byte-identical: {restored}")
-    if failures or not restored:
-        print(f"\nUNDETECTED MUTATIONS ({len(failures)}): " + "; ".join(failures))
-        return 1
-    print(f"\nAll {len(MUTATIONS)} mutations detected by the test suite.")
-    return 0
+    with tempfile.TemporaryDirectory(prefix="musicbox-mutations-") as tmp:
+        root = Path(tmp) / "flask-server"
+        # Copy only Python source, excluding local credentials, databases and caches.
+        for path in [*ROOT.glob("*.py"), *ROOT.glob("multiuser/**/*.py"), *ROOT.glob("tests/*.py")]:
+            destination = root / path.relative_to(ROOT)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+        suites = {}
+        for module, old, new, suite, selector in MUTATIONS:
+            suites.setdefault(suite, []).append(selector)
+            source = (root / f"{module}.py").read_text()
+            if source.count(old) != 1:
+                raise ValueError(f"Expected one mutation target in {module} for {selector}")
+            compile(source.replace(old, new), module, "exec")
+        for suite, selectors in suites.items():
+            if not check(root, suite, " or ".join(selectors), mutated=False):
+                print(f"Baseline failed for {suite}")
+                return 1
+
+        missed = []
+        for module, old, new, suite, selector in MUTATIONS:
+            path = root / f"{module}.py"
+            original = path.read_text()
+            path.write_text(original.replace(old, new))
+            try:
+                caught = check(root, suite, selector, mutated=True)
+            finally:
+                path.write_text(original)
+            print("CAUGHT" if caught else "MISSED", module, selector, flush=True)
+            if not caught:
+                missed.append(selector)
+        print(f"{len(MUTATIONS) - len(missed)}/{len(MUTATIONS)} mutations detected")
+        return int(bool(missed))
 
 
 if __name__ == "__main__":

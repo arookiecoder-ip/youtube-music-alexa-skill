@@ -1,5 +1,5 @@
 """Exercise the actual queue route without starting Alexa or downloading audio."""
-import ast
+from feature_support import Runtime
 import copy
 import secrets
 from pathlib import Path
@@ -37,10 +37,12 @@ class PhoneQueueTests(unittest.TestCase):
             '_playback_output': self.output, 'OutputConflict': OutputConflict,
             '_bump_playback_generation': Mock(), '_ensure_audio_ready_for_play': Mock(),
             '_queue_commands': QueueCommands(), '_queue_version_locked': lambda: 1}
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        routes = [node for node in ast.parse(source.read_text()).body
-                  if isinstance(node, ast.FunctionDef) and node.name in ('app_queue', 'handle_output_conflict')]
-        exec(compile(ast.Module(body=routes, type_ignores=[]), str(source), 'exec'), namespace)
+        from app_queue_routes import register_app_queue_routes
+        from output_routes import register_output_routes
+        runtime = Runtime(namespace)
+        (runtime._claim_alexa_output, runtime._HANDOFF_PAUSE_TIMEOUT,
+         runtime._pause_echo_for_handoff) = register_output_routes(self.app, runtime)
+        register_app_queue_routes(self.app, runtime)
         self.namespace = namespace
         self.client = self.app.test_client()
 

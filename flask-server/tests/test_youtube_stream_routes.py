@@ -27,7 +27,7 @@ class StreamRoutes(unittest.TestCase):
         evidence = {'video_id':VID, 'delivered':False}
         with server.app.test_request_context('/proxy/?video_id='+VID), \
                 mock.patch.dict(server._now_playing, {'video_id':'a'*11, 'alexa_intent_at':10}), \
-                mock.patch.object(server, '_prefetched_next', evidence), \
+                mock.patch.object(server._playback_revision_state, 'prefetched_next', evidence), \
                 mock.patch.object(server, '_confirm_stream_delivery'):
             response = server._serve_youtube_stream(VID, confirm=True)
             self.assertFalse(evidence['delivered'])
@@ -39,7 +39,7 @@ class StreamRoutes(unittest.TestCase):
         evidence = {'video_id':VID, 'delivered':False}
         server._youtube_stream_for().open.side_effect = StreamError('track_unavailable',404)
         with server.app.test_request_context('/proxy/?video_id='+VID), \
-                mock.patch.object(server, '_prefetched_next', evidence):
+                mock.patch.object(server._playback_revision_state, 'prefetched_next', evidence):
             response = server._serve_youtube_stream(VID, confirm=True)
             self.assertEqual(response.status_code,404)
             self.assertFalse(evidence['delivered'])

@@ -1,6 +1,5 @@
 """Real Flask ownership/queue handlers with only physical Echo calls stubbed."""
-import ast
-from pathlib import Path
+from feature_support import Runtime, bind_core
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, AsyncMock
@@ -23,6 +22,7 @@ class OutputRoutesTests(PhoneQueueTests):
         self.namespace['_stop_alexa_auth_failure'] = Mock()
         self.namespace['restore_snapshot'] = restore_snapshot
         self.namespace["_playback_failover_budget"] = PlaybackFailoverBudget()
+        self.namespace['_playback_revision_state'] = SimpleNamespace(last_reposition_at=0.0)
         self.seek_dispatch = Mock(return_value=None)
         self.namespace['_dispatch_play_with_retry'] = self.seek_dispatch
         self.schedule_seek = Mock()
@@ -55,11 +55,13 @@ class OutputRoutesTests(PhoneQueueTests):
         self.namespace.update(alexa_remote=SimpleNamespace(remote=SimpleNamespace(command=self.command)),
                               _get_now_playing=lambda: dict(self.state),
                               _cancel_pending_dispatch=Mock(), _bump_playback_generation=Mock())
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        functions = [node for node in ast.parse(source.read_text()).body
-                     if isinstance(node, ast.FunctionDef) and node.name in
-                     ('app_playback_output', '_pause_echo_for_handoff', '_claim_alexa_output', 'alexa_command', 'alexa_seek', '_command_alexa_volume')]
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), self.namespace)
+        from echo_command_routes import register_echo_command_routes
+        from skill_radio_routes import register_skill_radio_routes
+        bind_core(self.namespace, '_command_alexa_volume')
+        runtime = Runtime(self.namespace)
+        runtime.alexa_command = register_echo_command_routes(self.app, runtime)
+        register_skill_radio_routes(self.app, runtime)
+        runtime.get_radio = self.app.view_functions['get_radio']
 
     def output_request(self, action, token=''):
         return self.client.post('/api/app/output/', json={'action': action,
@@ -170,14 +172,8 @@ class OutputRoutesTests(PhoneQueueTests):
         self.assertFalse(self.state['playback_processing'])
 
     def test_phone_radio_lookup_does_not_replace_queue_or_claim_echo(self):
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        function = next(node for node in ast.parse(source.read_text()).body
-                        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'get_radio')
-        # Call the real handler in a request context; no Flask async adapter needed.
-        function.decorator_list = []
         self.namespace.update(Supporting=SimpleNamespace(get_radio_queue=AsyncMock(return_value=[track(B)])),
                               logger=Mock(), _update_now_playing=Mock())
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), self.namespace)
         claim = self.output_request('claim').json
         before = copy.deepcopy(self.state)
         with self.app.test_request_context('/get_radio/?video_id=' + A + '&update_queue=0'):
@@ -408,9 +404,7 @@ class OutputRoutesTests(PhoneQueueTests):
 
     def test_volume_reads_keep_successful_target_then_reconcile_external_changes(self):
         import time
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        read_fn = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == '_read_alexa_volume')
-        exec(compile(ast.Module(body=[read_fn], type_ignores=[]), str(source), 'exec'), self.namespace)
+        bind_core(self.namespace, '_read_alexa_volume')
         values = {'echo-one':40}
         self.namespace['_get_volume_state'] = lambda serial: values[serial]
         self.namespace['_record_volume_state'] = lambda serial, value, notify=False: values.update({serial:value})
@@ -426,9 +420,7 @@ class OutputRoutesTests(PhoneQueueTests):
         self.assertEqual(values['echo-one'], 40)
 
     def test_slow_volume_read_does_not_block_or_overwrite_new_command(self):
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        read_fn = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == '_read_alexa_volume')
-        exec(compile(ast.Module(body=[read_fn], type_ignores=[]), str(source), 'exec'), self.namespace)
+        bind_core(self.namespace, '_read_alexa_volume')
         started, release = threading.Event(), threading.Event()
         values, replies = {'echo-one': 40}, []
         self.namespace['_get_volume_state'] = lambda serial: values[serial]

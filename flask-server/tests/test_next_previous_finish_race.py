@@ -466,9 +466,9 @@ class ClickedNextBeforeStartedIsResilientToLateFinished(_BaseScenario):
         self.assertEqual(snap['queue_index'], 1)
         # The cached pre-fetch record (set when Echo fetched the next
         # track) is allowed to be present, but never for the old track.
-        if server._prefetched_next:
+        if server._playback_revision_state.prefetched_next:
             self.assertNotEqual(
-                server._prefetched_next.get('video_id'), 'CURRENT00001',
+                server._playback_revision_state.prefetched_next.get('video_id'), 'CURRENT00001',
                 msg="the prefetched-next slot must not be polluted with "
                     "the just-finished track's id")
 

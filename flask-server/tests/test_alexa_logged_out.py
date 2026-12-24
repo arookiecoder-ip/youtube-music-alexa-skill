@@ -1,5 +1,6 @@
 """Voice playback remains observable after Amazon remote auth expires."""
 import ast
+from feature_support import Runtime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,9 +17,14 @@ class LoggedOutEchoTests(unittest.TestCase):
             _get_now_playing=lambda:dict(self.np),error_response=lambda message,status,**kwargs:(jsonify(error={'message':message,**kwargs}),status),
             _cancel_pending_dispatch=Mock(),OutputConflict=RuntimeError)
         source=Path(__file__).resolve().parents[1]/'server.py'
-        names={'guard_logged_out_echo_controls','_active_logged_out_echo','alexa_devices','_pause_echo_for_mobile','_pause_echo_for_handoff'}
+        names={'guard_logged_out_echo_controls','_active_logged_out_echo','alexa_devices'}
         nodes=[n for n in ast.parse(source.read_text()).body if isinstance(n,ast.FunctionDef) and n.name in names]
         exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),self.ns)
+        from mobile_routes import register_mobile_routes
+        from output_routes import register_output_routes
+        runtime = Runtime(self.ns)
+        runtime._pause_echo_for_handoff = register_output_routes(self.app, runtime)[2]
+        runtime._pause_echo_for_mobile = register_mobile_routes(Flask(__name__), runtime)[0]
         self.mutations=Mock(return_value='ok')
         for path in ['/alexa/command/','/alexa/seek/','/alexa/queue_remove/','/alexa/state_event/','/api/app/queue/']:
             self.app.add_url_rule(path,path,lambda:self.mutations(),methods=['POST'])

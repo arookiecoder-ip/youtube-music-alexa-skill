@@ -17,7 +17,7 @@ from playback_output import OutputConflict
 logger = logging.getLogger(__name__)
 
 
-_JAM_ENDED_HTML = """<!DOCTYPE html>
+JAM_ENDED_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jam ended</title>
@@ -234,7 +234,7 @@ def register_jam_routes(
         invite = token
         token = jam_members.resolve(invite)
         if not token or not token_valid(token):
-            return no_store(app.make_response((_JAM_ENDED_HTML, 410)))
+            return no_store(app.make_response((JAM_ENDED_HTML, 410)))
         if request.method == 'GET':
             return no_store(app.make_response(render_template('jam_invite.html', token=invite)))
         if not request.is_json:
@@ -281,7 +281,7 @@ def register_jam_routes(
     def jam_room_page():
         token, member = access_token()
         if not token:
-            return no_store(app.make_response((_JAM_ENDED_HTML, 410)))
+            return no_store(app.make_response((JAM_ENDED_HTML, 410)))
         return no_store(redirect('/?jam=1'))
 
     @app.route('/api/jam/audio/<video_id>', methods=['GET', 'HEAD'])

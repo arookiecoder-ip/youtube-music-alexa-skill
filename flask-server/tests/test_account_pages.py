@@ -1,5 +1,5 @@
 """Real account routes: owner access, lease fencing and no credential caching."""
-import ast
+from feature_support import Runtime
 from pathlib import Path
 from unittest.mock import Mock
 from types import SimpleNamespace
@@ -20,8 +20,8 @@ class AccountPageTests(unittest.TestCase):
             _logged_in=lambda:self.logged,_browser_owner_id=lambda:'owner',_no_store=no_store,
             error_response=lambda message,status:(jsonify(error=message),status),
             _youtube_browser_sessions=SimpleNamespace(_lock=__import__("threading").RLock(),COOKIE_NAME='lease',authorize=lambda owner,token:self.allowed and token=='valid',controller=self.controller))
-        nodes=[n for n in ast.parse((root/'server.py').read_text()).body if isinstance(n,ast.FunctionDef) and n.name in ['account_signin_page','youtube_browser_surface']]
-        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(root/'server.py'),'exec'),namespace)
+        from youtube_browser_routes import register_youtube_browser_routes
+        register_youtube_browser_routes(app, Runtime(namespace))
         self.client=app.test_client()
     def test_pages_are_owner_only(self):
         self.logged=False

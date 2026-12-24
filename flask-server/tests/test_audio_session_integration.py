@@ -46,7 +46,7 @@ class ScopedAudioIntegrationTests(unittest.TestCase):
     def test_unchanged_poll_omits_queue_but_mutations_send_complete_metadata(self):
         state = dict(server._now_playing, queue=[{'video_id': VID, 'title': 'Song'}])
         headers = {'X-Api-Key': server.API_KEY}
-        with patch.object(server, '_now_playing', state), patch.object(server, '_queue_seen_obj', None), patch.object(server, '_queue_version', 0):
+        with patch.object(server, '_now_playing', state), patch.object(server._playback_revisions, 'state', return_value=server.PlaybackRevisions()):
             first = self.client.get('/alexa/now_playing/?serial=echo', headers=headers).json
             self.assertEqual(len(first['queue']), 1)
             slim = self.client.get('/alexa/now_playing/?serial=echo&queue_version=' + str(first['queue_version']), headers=headers).json

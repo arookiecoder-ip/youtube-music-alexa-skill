@@ -1,5 +1,6 @@
 """Echo URL normalization, stream routing and failure identity regressions."""
 import ast
+from feature_support import Runtime
 import asyncio
 import copy
 import threading
@@ -23,16 +24,13 @@ class EchoStreamFailureTests(unittest.TestCase):
         self.assertEqual(env['PUBLIC_BASE_URL'], 'https://alexa.synthora.in')
 
     def test_missing_config_uses_public_request_origin_not_ip_locked_google_url(self):
-        tree = ast.parse(SOURCE.read_text())
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Supporting')
-        fn = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'get_stream')
-        fn.decorator_list = []
+        from music_provider import build_music_provider
         direct = Mock(side_effect=AssertionError('Echo must never receive IP-locked URL'))
         ns = {'_multiuser_layer': None, 'PUBLIC_BASE_URL': '', 'has_request_context': has_request_context, 'request': request,
               '_ensure_audio_ready_for_play': Mock(),
               'threading': SimpleNamespace(Thread=Mock(return_value=Mock())), 'API_KEY': 'test-key',
               'Supporting': SimpleNamespace(ensure_downloaded=Mock(), resolve_direct_url=direct), 'asyncio': asyncio}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), 'exec'), ns)
+        ns['get_stream'] = build_music_provider(Runtime(ns)).get_stream
         with Flask(__name__).test_request_context('/', base_url='http://alexa.synthora.in'):
             result = asyncio.run(ns['get_stream']('abcdefghijk'))
         self.assertEqual(result['audio_url'], 'https://alexa.synthora.in/proxy/?video_id=abcdefghijk&key=test-key')
@@ -52,9 +50,7 @@ class EchoStreamFailureTests(unittest.TestCase):
         self._failure_case('newtrack001', ignored=False, unavailable=True)
 
     def _failure_case(self, video, ignored, cancel_retry=False, unavailable=False):
-        tree = ast.parse(SOURCE.read_text())
-        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'alexa_state_event')
-        fn.decorator_list = []
+        from echo_event_routes import register_echo_event_routes
         state = {'video_id': 'newtrack001', 'playing': True, 'playback_processing': True,
                  'playback_revision': 3, 'queue': [{'video_id': 'newtrack001'}, {'video_id': 'nexttrack01'}]}
         original_queue = copy.deepcopy(state['queue'])
@@ -71,7 +67,9 @@ class EchoStreamFailureTests(unittest.TestCase):
               '_is_dead_or_flaky_video': lambda vid: unavailable,
               '_still_relevant_video': lambda vid: state['video_id'] == vid, '_auto_advance_after_failure': advance,
               '_delayed': lambda seconds, target, args=(), start=True: timer(seconds, lambda: target(*args))}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), 'exec'), ns)
+        app = Flask(__name__)
+        register_echo_event_routes(app, Runtime(ns))
+        ns['alexa_state_event'] = app.view_functions['alexa_state_event']
         with Flask(__name__).test_request_context('/', method='POST', json={
             'event': 'failed', 'video_id': video, 'error_type': 'MEDIA_ERROR_SERVICE_UNAVAILABLE'}):
             ns['alexa_state_event']()

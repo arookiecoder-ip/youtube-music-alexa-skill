@@ -1,4 +1,5 @@
 import ast
+from feature_support import Runtime
 import asyncio
 from pathlib import Path
 import tempfile
@@ -46,10 +47,7 @@ class RadioPersonalizationTests(unittest.TestCase):
         self.assertTrue(headers['authorization'].startswith('SAPISIDHASH '))
 
     def test_each_radio_request_uses_its_own_seed_and_provider_order(self):
-        tree = ast.parse((Path(__file__).resolve().parents[1] / 'server.py').read_text())
-        supporting = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Supporting')
-        node = next(n for n in supporting.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'get_radio_queue')
-        node.decorator_list = []
+        from music_provider import build_music_provider
         client = Mock()
         def playlist(**kwargs):
             seed = kwargs['videoId']
@@ -61,7 +59,7 @@ class RadioPersonalizationTests(unittest.TestCase):
                   _artist_credit_from_list=lambda value: '', _artist_entries_from_item=lambda value: [],
                   Supporting=Mock())
         ns['Supporting'].duration_ms.return_value = 0
-        exec(compile(ast.Module(body=[node], type_ignores=[]), 'server.py', 'exec'), ns)
+        ns['get_radio_queue'] = build_music_provider(Runtime(ns)).get_radio_queue
         first = asyncio.run(ns['get_radio_queue']('aaaaaaaaaaa'))
         second = asyncio.run(ns['get_radio_queue']('bbbbbbbbbbb'))
         self.assertEqual([row['video_id'] for row in first], ['aaaaaaaaaaa', 'nextaaaaaaa'])

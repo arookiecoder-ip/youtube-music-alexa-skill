@@ -39,6 +39,7 @@ class EchoAdapterTests(unittest.TestCase):
             play(serial, video, offset)
         self.ns=dict(_schedule_play_dispatch=schedule, _PLAYER_IDENTITY=self.identity,_np_lock=lock,_now_playing=self.player,
             _playback_output=SimpleNamespace(snapshot=output),_claim_alexa_output=Mock(side_effect=claim),
+            _playback_revision_state=SimpleNamespace(prefetched_next=None),
             _notify_sse=Mock(),_update_now_playing=update,_ensure_audio_ready_for_play=Mock(),_arm_play=Mock(),_jam_token_valid=lambda token:True,
             _jam_rooms=SimpleNamespace(transact=lambda token:self.state),JamConflict=ValueError,
             alexa_remote=SimpleNamespace(remote=SimpleNamespace(play_video_id=play,command=Mock(return_value=None))),

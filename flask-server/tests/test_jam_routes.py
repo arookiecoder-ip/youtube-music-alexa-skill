@@ -41,7 +41,7 @@ class JamRouteTests(unittest.TestCase):
             _mu_web_identity=lambda:dict(id=request.headers['Test-User'],username=request.headers['Test-User'],role='user') if request.headers.get('Test-User') else None,
             _logged_in=lambda:bool(request.headers.get('Test-User')),
             _valid_key_supplied=lambda:request.headers.get('X-Api-Key')=='secret',
-            _no_store=lambda response:response,_JAM_ENDED_HTML='<h1>Jam ended</h1>',
+            _no_store=lambda response:response,JAM_ENDED_HTML='<h1>Jam ended</h1>',
             PUBLIC_BASE_URL='https://example.test',_jam_device_serial=lambda claim:'mobile:host-phone',
             _multiuser_layer=layer,_PLAYER_IDENTITY=identity,
             _player_identity_for_user_id=lambda user,role=None:'user:'+str(user),

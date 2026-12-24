@@ -1,7 +1,6 @@
 """Exercise the actual profile route without starting Alexa/browser services."""
-import ast
+from feature_support import Runtime
 import os
-from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -30,9 +29,8 @@ class ProfileStartupTests(unittest.TestCase):
             '_server_session_enabled': lambda: True,
             'os': os,
             '_youtube_browser_sessions': SimpleNamespace(status=lambda identity=None: browser)}
-        source = Path(__file__).resolve().parents[1] / 'server.py'
-        route = next(node for node in ast.parse(source.read_text()).body if isinstance(node, ast.FunctionDef) and node.name == 'profile_status')
-        exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), 'exec'), namespace)
+        from profile_routes import register_profile_routes
+        register_profile_routes(app, Runtime(namespace))
         self.namespace = namespace
         self.client = app.test_client()
 

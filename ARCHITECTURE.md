@@ -35,7 +35,19 @@ An accepted HTTP request, prepared URL, opened proxy connection, `PlaybackStarte
 
 | Path | Responsibility |
 | --- | --- |
-| [server.py](flask-server/server.py) | Flask app, access checks, account and playlist routes, shared queue and output coordination, skill webhooks and feature registration. |
+| [server.py](flask-server/server.py) | Flask app, startup, shared account registries, identity binding, access checks, provider lifecycle and feature registration. |
+| [login_routes.py](flask-server/login_routes.py), [profile_routes.py](flask-server/profile_routes.py), [amazon_routes.py](flask-server/amazon_routes.py) | Sign-in, second factors, sign-out, profile status and Amazon authentication. |
+| [youtube_browser_routes.py](flask-server/youtube_browser_routes.py), [youtube_form_routes.py](flask-server/youtube_form_routes.py) | Browser lifecycle, account selection, verification challenges and sign-in leases. |
+| [catalog_clients.py](flask-server/catalog_clients.py), [music_provider.py](flask-server/music_provider.py) | Per-worker provider sessions, credential changes, ranking, playlists and stream resolution. |
+| [library_routes.py](flask-server/library_routes.py), [like_routes.py](flask-server/like_routes.py), [track_routes.py](flask-server/track_routes.py) | Personal libraries, subscriptions, likes, track metadata, listens and lyrics. |
+| [search_routes.py](flask-server/search_routes.py), [play_routes.py](flask-server/play_routes.py), [queue_routes.py](flask-server/queue_routes.py) | Search, armed play lookup, play requests and queue edits. |
+| [output_routes.py](flask-server/output_routes.py), [mobile_routes.py](flask-server/mobile_routes.py), [app_queue_routes.py](flask-server/app_queue_routes.py) | Output handoff, phone and browser presence, and versioned phone queue commands. |
+| [skill_identity_routes.py](flask-server/skill_identity_routes.py), [skill_playlist_routes.py](flask-server/skill_playlist_routes.py), [skill_radio_routes.py](flask-server/skill_radio_routes.py) | Account linking, armed payloads, readiness, playlist windows and radio navigation. |
+| [echo_command_routes.py](flask-server/echo_command_routes.py), [echo_event_routes.py](flask-server/echo_event_routes.py), [echo_dispatch.py](flask-server/echo_dispatch.py) | Echo transport, seeking, playback callbacks and authorization failures. |
+| [queue_advance.py](flask-server/queue_advance.py), [queue_transition.py](flask-server/queue_transition.py) | Metadata recovery, radio refresh, neighbor selection and delivery-based advancement. |
+| [playback_confirmation.py](flask-server/playback_confirmation.py), [playback_recovery.py](flask-server/playback_recovery.py) | Buffering feedback, confirmation deadlines, retry limits and failover. |
+| [audio_routes.py](flask-server/audio_routes.py), [now_playing_routes.py](flask-server/now_playing_routes.py) | Audio relay, delivery evidence, polling and event snapshots. |
+| [status_routes.py](flask-server/status_routes.py), [timer_routes.py](flask-server/timer_routes.py) | Operator status, journal APIs and sleep timer expiration. |
 | [album_routes.py](flask-server/album_routes.py), [artist_routes.py](flask-server/artist_routes.py), [explore_routes.py](flask-server/explore_routes.py) | Album details, artwork, artist profiles, releases, Explore, moods and search suggestions. |
 | [catalog_errors.py](flask-server/catalog_errors.py), [track_metadata.py](flask-server/track_metadata.py) | Shared identifier checks, error classification, artist credits and thumbnails. |
 | [history_routes.py](flask-server/history_routes.py) | Provider listening history and verified removal of an individual listen. |
@@ -49,7 +61,7 @@ An accepted HTTP request, prepared URL, opened proxy connection, `PlaybackStarte
 | [audio_jobs.py](flask-server/audio_jobs.py) | Bounded, keyed URL-preparation pool with foreground priority and limited speculative work. |
 | [playback_output.py](flask-server/playback_output.py), [playback_contract.py](flask-server/playback_contract.py) | Output tokens/leases/revisions and monotonic failed-command rollback. |
 | [queue_commands.py](flask-server/queue_commands.py) | Bounded idempotent command replay protection. |
-| [playback_store.py](flask-server/playback_store.py) | Stable queue occurrences and coalesced durable metadata writes. |
+| [playback_store.py](flask-server/playback_store.py) | Per-account queue versions, cancellation generations, Echo delivery evidence, stable queue occurrences and durable metadata writes. |
 | [mobile_devices.py](flask-server/mobile_devices.py), [playback_failover.py](flask-server/playback_failover.py) | Device presence, command delivery, bounded waits and eligible disconnected-owner fallback. |
 | [audio_credentials.py](flask-server/audio_credentials.py) | Audio-only session credentials and validation. |
 | [alexa_remote.py](flask-server/alexa_remote.py) | Amazon session/login proxy, online device checks and custom-skill transport dispatch. |
@@ -58,6 +70,14 @@ An accepted HTTP request, prepared URL, opened proxy connection, `PlaybackStarte
 | [status_monitor.py](flask-server/status_monitor.py), [status_journal.py](flask-server/status_journal.py) | Bounded process/request/resource telemetry and operational journal. |
 | [templates/static/js](flask-server/templates/static/js) | Web state acceptance, local browser rendering, device presence and UI. |
 | [lambda/lambda_function.py](lambda/lambda_function.py), [player.py](lambda/mediaUtils/player.py) | Custom-skill intents, AudioPlayer events, exact armed plays and authoritative successor requests. |
+
+## Server startup and playback locks
+
+The gateway still loads one Flask application. Each feature registers its views on that application at startup. The runtime argument points to the running server module so that worker threads, account registries and provider clients have one owner even when the entry point runs as `__main__`. Route modules must use the supplied runtime for shared state. Importing the server from a route risks creating a second application.
+
+Queue writers hold the current account's playback lock and install a new list when the queue changes. Copy the affected rows before editing metadata. This keeps earlier snapshots stable while the HTTP response is encoded outside the lock. The revision tracker skips normalization when it sees the same list again. Duplicate tracks retain their individual entry IDs. Queue versions, prefetch evidence, seek timestamps and cancellation generations are discarded when that account's player is purged.
+
+Use `python scripts/run-regressions.py --results /tmp/musicbox-results` to run the isolated backend and browser logic suites. The separate `python flask-server/tests/mutation_check.py` exercises playback fault detection in a temporary source copy.
 
 ## Feed refresh and account isolation
 

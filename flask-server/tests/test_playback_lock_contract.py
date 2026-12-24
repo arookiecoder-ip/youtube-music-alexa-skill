@@ -1,5 +1,6 @@
 """Actual non-reentrant-lock checks for maintenance and fallback control paths."""
 import ast
+from feature_support import Runtime, bind_core
 import asyncio
 from pathlib import Path
 import threading
@@ -9,8 +10,7 @@ import unittest
 from unittest.mock import Mock
 from flask import Flask, request, jsonify
 
-SOURCE = Path(__file__).resolve().parents[1] / 'server.py'
-TREE = ast.parse(SOURCE.read_text())
+SOURCE_DIR = Path(__file__).resolve().parents[1]
 
 
 class ProductionLock:
@@ -23,11 +23,6 @@ class ProductionLock:
 
 
 class PlaybackLockContractTests(unittest.TestCase):
-    def functions(self, names, namespace):
-        nodes = [node for node in TREE.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name in names]
-        for node in nodes: node.decorator_list=[]
-        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),namespace)
-
     def test_thumbnail_backfill_notifies_once_after_releasing_lock(self):
         lock = ProductionLock()
         state = {'queue':[{'video_id':'A','thumbnail':''},{'video_id':'B','thumbnail':'existing'}]}
@@ -36,8 +31,11 @@ class PlaybackLockContractTests(unittest.TestCase):
             with lock: notifications.append(True)
         namespace=dict(_np_lock=lock,_now_playing=state,_lookup_video_metadata=lambda _: {'thumbnail':'https://cover'},
             _thumbnail_url=lambda value:value,_notify_sse=notify,time=time,logger=Mock())
-        self.functions({'_backfill_queue_thumbnail'},namespace)
+        from queue_advance import build_queue_advance
+        namespace['_backfill_queue_thumbnail'] = build_queue_advance(Runtime(namespace))[2]
+        previous = state['queue']
         namespace['_backfill_queue_thumbnail']('A')
+        self.assertEqual(previous[0]['thumbnail'], '')
         self.assertEqual(state['queue'][0]['thumbnail'],'https://cover')
         self.assertEqual(state['queue'][1]['thumbnail'],'existing')
         self.assertEqual(notifications,[True])
@@ -52,7 +50,11 @@ class PlaybackLockContractTests(unittest.TestCase):
             _get_ytmusic_home=lambda:client,_bump_liked_version=Mock(),
             _liked_cache=lambda:SimpleNamespace(update=Mock()),
             asyncio=asyncio,request=request,jsonify=jsonify,logger=Mock())
-        self.functions({'_get_now_playing','alexa_like'},namespace)
+        from like_routes import register_like_routes
+        bind_core(namespace, '_get_now_playing')
+        app = Flask(__name__)
+        register_like_routes(app, Runtime(namespace))
+        namespace['alexa_like'] = app.view_functions['alexa_like']
         with Flask(__name__).test_request_context('/alexa/like/',method='POST',json={'action':'LIKE'}):
             response=asyncio.run(namespace['alexa_like']())
         self.assertEqual(response.get_json()['video_id'],'abcdefghijk')
@@ -61,9 +63,16 @@ class PlaybackLockContractTests(unittest.TestCase):
     def test_lock_taking_helpers_are_never_called_inside_playback_lock(self):
         helpers={'_schedule_play_dispatch','_claim_alexa_output','_get_now_playing','_update_now_playing',
             '_notify_sse','_schedule_alexa_queue_sync','_reconcile_buffered_alexa_start'}
-        violations=[]
-        for node in ast.walk(TREE):
-            if isinstance(node,ast.With) and any(isinstance(item.context_expr,ast.Name) and item.context_expr.id=='_np_lock' for item in node.items):
-                violations += [(call.lineno,call.func.id) for call in ast.walk(node)
-                    if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id in helpers]
+        def name(expr):
+            return getattr(expr, 'id', getattr(expr, 'attr', None))
+
+        violations = []
+        for path in SOURCE_DIR.glob('*.py'):
+            source = path.read_text()
+            if '_np_lock' not in source:
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.With) and any(name(i.context_expr) == '_np_lock' for i in node.items):
+                    violations.extend((path.name, call.lineno, name(call.func)) for call in ast.walk(node)
+                                      if isinstance(call, ast.Call) and name(call.func) in helpers)
         self.assertEqual(violations,[])

@@ -1,8 +1,7 @@
 """Exercise the real search route without YouTube/account side effects."""
-import ast
+from feature_support import Runtime
 import collections
 import logging
-from pathlib import Path
 import re
 import unittest
 from types import SimpleNamespace
@@ -19,14 +18,13 @@ class SearchAudioFallbackTests(unittest.TestCase):
                 return audio or []
             return mixed
         client.search.side_effect = search
-        tree = ast.parse((Path(__file__).parents[1] / 'server.py').read_text())
-        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'alexa_search')
+        from search_routes import register_search_routes
         env = dict(Supporting=SimpleNamespace(duration_ms=lambda item: 180000), app=app, request=request, jsonify=jsonify, collections=collections, re=re,
                    _artist_entries_from_item=lambda item, fallback="": item.get("artists", []),
                    YTMusic=lambda: client, logger=logging.getLogger('search-test'),
                    _valid_video_id=lambda value: bool(re.fullmatch(r'[a-zA-Z0-9_-]{11}', value or '')),
                    error_response=lambda message, status: (jsonify(error=message), status))
-        exec(compile(ast.Module(body=[function], type_ignores=[]), 'server-search-route', 'exec'), env)
+        register_search_routes(app, Runtime(env))
         return app.test_client().get('/alexa/search/', query_string={'q': query}).get_json(), client
     def song(self, kind='song'):
         return dict(resultType=kind, videoId='abcdefghijk', title='Song', artists=[dict(name='Artist')])

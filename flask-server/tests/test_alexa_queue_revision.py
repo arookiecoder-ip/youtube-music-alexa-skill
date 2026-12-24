@@ -586,14 +586,14 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def test_removed_prefetch_is_not_promoted_even_without_a_protocol2_decision(self):
         self._set_queue([_meta('A'),_meta('C')])
         server._now_playing.update(playing=False,queue_web_dirty=True)
-        with mock.patch.object(server,'_prefetched_next',{'video_id':'B','at':server.time.time()}):
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next',{'video_id':'B','at':server.time.time()}):
             self.assertFalse(server._promote_next_track('test'))
         self.assertEqual(server._now_playing['video_id'],'A')
 
     def test_requested_prefetch_without_audio_bytes_cannot_start_progress(self):
         self._set_queue([_meta('A'), _meta('B')])
         server._now_playing.update(playing=False, playback_confirmed=False)
-        with mock.patch.object(server, '_prefetched_next', {'video_id':'B', 'at':server.time.time(), 'delivered':False}):
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next', {'video_id':'B', 'at':server.time.time(), 'delivered':False}):
             self.assertFalse(server._promote_next_track('failed prefetch'))
         self.assertEqual(server._now_playing['video_id'], 'A')
         self.assertFalse(server._now_playing['playing'])
@@ -694,10 +694,10 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def test_failed_buffered_track_invalidates_prefetch_but_not_current_track(self):
         decision = self.decision()
         evidence = {'video_id':'B', 'at':server.time.time(), 'delivered':True}
-        with mock.patch.object(server, '_prefetched_next', evidence):
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next', evidence):
             self.client.post('/alexa/state_event/', query_string={'key':server.API_KEY}, json={
                 'event':'failed', 'video_id':'B', 'token':'1|B|q' + decision['decision_id']})
-            self.assertIsNone(server._prefetched_next)
+            self.assertIsNone(server._playback_revision_state.prefetched_next)
         self.assertTrue(server._now_playing['playing'])
         self.assertEqual(server._now_playing['video_id'], 'A')
 
@@ -705,6 +705,6 @@ class AlexaQueueRevisionTests(NextTrackBase):
         self._set_queue([_meta('A'),_meta('C')],current_index=1)
         server._now_playing.update(playing=False,queue_web_dirty=True,_alexa_pending={
             'current_video':'C','loop':True})
-        with mock.patch.object(server,'_prefetched_next',{'video_id':'A','at':server.time.time(),'delivered':True}), mock.patch.object(server,'_notify_sse'), mock.patch.object(server,'_record_listen'), mock.patch.object(server.threading,'Thread'):
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next',{'video_id':'A','at':server.time.time(),'delivered':True}), mock.patch.object(server,'_notify_sse'), mock.patch.object(server,'_record_listen'), mock.patch.object(server.threading,'Thread'):
             self.assertTrue(server._promote_next_track('test'))
         self.assertEqual(server._now_playing['video_id'],'A')

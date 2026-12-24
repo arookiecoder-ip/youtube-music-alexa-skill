@@ -1,5 +1,5 @@
-import ast
 from contextlib import contextmanager
+from feature_support import Runtime
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -76,24 +76,20 @@ class PlaybackTimersTests(unittest.TestCase):
                   _jam_token_valid=Mock(return_value=True), _jam_members=Mock(), _jam_rooms=Mock(), _jam_drive=Mock())
         ns['_playback_output'].snapshot.return_value = self.target
         ns['time'].time.return_value = self.now
-        tree = ast.parse((Path(__file__).resolve().parents[1] / 'server.py').read_text())
-        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('playback_sleep_timer', '_expire_playback_timer')]
-        for node in nodes:
-            node.decorator_list = []
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), 'server.py', 'exec'), ns)
-        app.add_url_rule('/timer', view_func=ns['playback_sleep_timer'], methods=['GET', 'POST', 'DELETE'])
+        from timer_routes import register_timer_routes
+        ns['_expire_playback_timer'], _ = register_timer_routes(app, Runtime(ns), now=ns['time'].time)
         return ns
 
     def test_route_validation_and_remote_deadline(self):
         ns = self.route_namespace()
         client = ns['app'].test_client()
-        self.assertEqual(client.post('/timer', json={'minutes': True}).status_code, 400)
-        response = client.post('/timer', json={'minutes': 5})
+        self.assertEqual(client.post('/api/app/sleep-timer/', json={'minutes': True}).status_code, 400)
+        response = client.post('/api/app/sleep-timer/', json={'minutes': 5})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json['deadline_ms'], 1300000)
         self.assertEqual(response.json['remaining_ms'], 300000)
-        self.assertEqual(client.post('/timer', json={'minutes': 0}).json['deadline_ms'], 0)
-        self.assertEqual(client.get('/timer').json['deadline_ms'], 0)
+        self.assertEqual(client.post('/api/app/sleep-timer/', json={'minutes': 0}).json['deadline_ms'], 0)
+        self.assertEqual(client.get('/api/app/sleep-timer/').json['deadline_ms'], 0)
 
     def test_expiry_is_pause_not_toggle_and_cannot_pause_replacement_output(self):
         ns = self.route_namespace()

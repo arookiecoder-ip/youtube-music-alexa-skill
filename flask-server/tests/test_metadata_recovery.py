@@ -1,12 +1,10 @@
 """Exercise real metadata/enrichment functions without contacting YouTube."""
-import ast
+from feature_support import Runtime, bind_core
 import threading
 import time
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-SOURCE = Path(__file__).resolve().parents[1] / 'server.py'
 VIDEO = 'AAAAAAAAAAA'
 
 def namespace(queued=None, streaming=None):
@@ -16,9 +14,9 @@ def namespace(queued=None, streaming=None):
         _youtube_stream_for=lambda: relay, _get_ytmusic=lambda: yt, _clean_artist_credit=lambda v: v or '',
         _current_identity=lambda: 'owner',
         Supporting=SimpleNamespace(probe_metadata=Mock(return_value=None)), logger=Mock())
-    nodes = [n for n in ast.parse(SOURCE.read_text()).body if isinstance(n, ast.FunctionDef)
-        and n.name in ('_lookup_video_metadata', '_lookup_and_update_np')]
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), ns)
+    from queue_advance import build_queue_advance
+    bind_core(ns, '_lookup_video_metadata')
+    ns['_lookup_and_update_np'] = build_queue_advance(Runtime(ns))[0]
     return ns, yt, relay
 
 def test_placeholder_queue_title_and_duration_use_streaming_metadata_without_subprocess():
@@ -54,7 +52,10 @@ def test_late_metadata_cannot_overwrite_new_song_and_queue_identity_is_preserved
     ns.update(_np_lookup_lock=threading.Lock(),_np_lookup_inflight=set(),_np_lock=threading.Lock(),
         _now_playing=state,time=time,_notify_sse=Mock(),_thumbnail_url=lambda x:x,_update_now_playing=lambda **kw:state.update(kw))
     ns['_lookup_video_metadata']=lambda v:{'title':'Resolved','artist':'Artist','duration_ms':10000}
+    previous = state['queue']
     ns['_lookup_and_update_np'](VIDEO)
+    assert previous[0]['title'] == 'YouTube track' and previous[0]['duration_ms'] == 0
+    assert previous is not state['queue']
     assert state['title']=='Resolved' and state['queue'][0]['duration_ms']==10000
     assert state['queue'][0]['entry_id']=='entry' and state['position_ms']==4000
     def delayed(v):

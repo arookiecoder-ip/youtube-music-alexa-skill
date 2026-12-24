@@ -15,8 +15,8 @@ const PROCESSING_CSS = fs.readFileSync(
   path.join(__dirname, '..', 'templates', 'static', 'css', 'player-processing.css'),
   'utf8'
 );
-const SERVER_SRC = fs.readFileSync(
-  path.join(__dirname, '..', 'server.py'),
+const COMMAND_SRC = fs.readFileSync(
+  path.join(__dirname, '..', 'echo_command_routes.py'),
   'utf8'
 );
 
@@ -110,9 +110,9 @@ function main() {
   checkTrue('real progress fill is hidden while processing',
             PROCESSING_CSS.includes('width: 0 !important') && PROCESSING_CSS.includes('opacity: 0 !important'));
   checkTrue('paused seek clears the shared processing marker and bumps revision',
-            SERVER_SRC.includes("_now_playing['playback_processing'] = False")
-            && SERVER_SRC.includes("_now_playing['playback_revision'] = int(_now_playing.get('playback_revision', 0)) + 1")
-            && SERVER_SRC.includes("return jsonify({'ok': True, 'paused': True})"));
+            COMMAND_SRC.includes("_now_playing['playback_processing'] = False")
+            && COMMAND_SRC.includes("_now_playing['playback_revision'] = int(runtime._now_playing.get('playback_revision', 0)) + 1")
+            && COMMAND_SRC.includes("return jsonify({'ok': True, 'paused': True})"));
   const { progress, state } = makeSandbox();
   progress.resetPending('video-1');
   check('new playback enters processing state immediately', state.playbackProcessing, true);

@@ -1,11 +1,10 @@
 """Real route bodies with isolated SQLite; no Google login or live writes."""
-import ast
+from feature_support import Runtime
 import re
 import sqlite3
 import tempfile
 import threading
 import unittest
-from pathlib import Path
 from unittest.mock import Mock
 from flask import Flask, jsonify, request
 from ytmusicapi.auth.types import AuthType
@@ -28,12 +27,11 @@ class StagedLibraryRouteTests(unittest.TestCase):
                        _playlist_tracks_cache_lock=threading.Lock(), _playlist_tracks_cache={},
                        _metadata_from_queue=lambda video: {}, _ensure_db=lambda: None,
                        error_response=lambda message, status: (jsonify(error=message), status))
-        names = {'alexa_like','api_get_liked_songs','api_get_library','api_create_library_playlist',
-                 'api_add_library_playlist_track','api_get_library_playlist','api_rename_library_playlist',
-                 'api_delete_library_playlist','api_subscribed_artists'}
-        nodes = [n for n in ast.parse((Path(__file__).parents[1]/'server.py').read_text()).body
-                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
-        exec(compile(ast.Module(body=nodes,type_ignores=[]), 'server.py', 'exec'), self.ns)
+        from library_routes import register_library_routes
+        from like_routes import register_like_routes
+        runtime = Runtime(self.ns)
+        register_like_routes(self.app, runtime)
+        register_library_routes(self.app, runtime)
         self.client = self.app.test_client()
 
     def test_unlinked_likes_roundtrip_without_google_mutation(self):
@@ -84,9 +82,7 @@ class PersonalizedCacheTests(unittest.TestCase):
         import asyncio
         import time
         from types import SimpleNamespace
-        tree = ast.parse((Path(__file__).parents[1]/'server.py').read_text())
-        supporting = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Supporting')
-        method = next(n for n in supporting.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='get_playlist_tracks')
+        from music_provider import build_music_provider
         identity = ['user:a']
         clients = {key: Mock() for key in ('user:a','user:b')}
         clients['user:a'].get_liked_songs.return_value = {'tracks':[{'videoId':'aaaaaaaaaaa','title':'A private like'}]}
@@ -98,8 +94,7 @@ class PersonalizedCacheTests(unittest.TestCase):
                      _PLAYLIST_TRACKS_CACHE_TTL=30, _operational=SimpleNamespace(cache=Mock()),
                      _artist_credit_from_list=lambda artists:'', _artist_entries_from_item=lambda item:[],
                      _valid_video_id=lambda key:len(key or '')==11)
-        node = ast.ClassDef(name='Supporting',bases=[],keywords=[],body=[method],decorator_list=[])
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[node],type_ignores=[])), 'server.py','exec'),scope)
+        scope['Supporting'] = build_music_provider(Runtime(scope))
         scope['Supporting'].duration_ms = lambda track:0
         a = asyncio.run(scope['Supporting'].get_playlist_tracks('LM'))
         identity[0]='user:b'
