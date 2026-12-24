@@ -327,6 +327,8 @@ def test_desktop_now_playing_fullscreen(app_origin):
         expect(page.locator('#np-tab-lyrics')).to_be_enabled()
         art = page.locator('#np-page-art')
         regular_width = art.bounding_box()['width']
+        shell_width = page.evaluate('document.documentElement.getBoundingClientRect().width')
+        fullscreen = page.locator('#now-playing-section')
         page.get_by_role('button', name='Enter fullscreen').click()
         page.wait_for_function('document.fullscreenElement === document.documentElement')
         expect(page.locator('#np-fullscreen-toggle')).to_have_accessible_name('Exit fullscreen')
@@ -366,22 +368,30 @@ def test_desktop_now_playing_fullscreen(app_origin):
         expect(lyrics).to_be_hidden()
         expect(page.locator('#np-tab-lyrics')).to_be_enabled()
         expect(page.locator('#np-lyrics-lines')).to_have_text('Unsynced verse')
-        # Chromium can composite the final transform a frame after the finish
-        # event. Measure the layout and viewport in the same rendering frame.
+        page.wait_for_function("!document.querySelector('.np-resizing')")
+        # A new track can also trigger the existing CSS transform transition.
+        # Sample the final position once both animation paths have settled.
         page.wait_for_function("""() => {
-            const box = document.getElementById('np-page-art').getBoundingClientRect();
-            return !document.querySelector('.np-resizing') &&
-                Math.abs(box.x + box.width / 2 - innerWidth / 2) < 2;
+            const art = document.getElementById('np-page-art');
+            return !art.getAnimations().some(animation =>
+                animation.playState === 'running' && animation.effect.getKeyframes().some(frame => 'transform' in frame)
+            ) && getComputedStyle(art).transform === 'none';
         }""", timeout=3000)
+        box = art.bounding_box()
+        assert abs(box['x'] + box['width'] / 2 - page.evaluate('innerWidth / 2')) < 2
+        assert fullscreen.bounding_box()['width'] == page.evaluate('innerWidth')
         page.evaluate('document.exitFullscreen()')
         expect(page.get_by_role('button', name='Enter fullscreen')).to_be_focused()
         expect(page.locator('#np-queue-list')).to_be_visible()
+        assert page.evaluate('document.documentElement.getBoundingClientRect().width') == shell_width
 
         page.evaluate('document.documentElement.requestFullscreen = undefined')
         page.get_by_role('button', name='Enter fullscreen').click()
         expect(page.get_by_role('button', name='Exit fullscreen')).to_be_visible()
+        assert fullscreen.bounding_box()['width'] == page.evaluate('innerWidth')
         page.keyboard.press('Escape')
         expect(page.get_by_role('button', name='Enter fullscreen')).to_be_visible()
+        assert page.evaluate('document.documentElement.getBoundingClientRect().width') == shell_width
         page.set_viewport_size({'width': 390, 'height': 844})
         expect(page.locator('#np-fullscreen-toggle')).to_be_hidden()
         browser.close()

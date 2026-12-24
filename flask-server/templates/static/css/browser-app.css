@@ -148,6 +148,14 @@
   #np-fullscreen-lyrics:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
   .np-fullscreen-button svg { width: 21px; height: 21px; }
 
+  /* The desktop shell reserves a scrollbar gutter to prevent layout shifts.
+     Fullscreen has no page scroll and needs the complete viewport width. */
+  html:has(body.now-playing-route #now-playing-section.np-fullscreen),
+  body.now-playing-route:has(#now-playing-section.np-fullscreen) {
+    scrollbar-gutter: auto;
+    overflow: hidden;
+  }
+
   body.now-playing-route #now-playing-section.np-fullscreen {
     inset: 0;
     z-index: 260;
