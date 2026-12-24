@@ -308,8 +308,12 @@ def test_desktop_now_playing_fullscreen(app_origin):
         page.route('**/api/track/BBBBBBBBBBB/lyrics', lambda route: route.fulfill(
             json={'available': True, 'text': 'Unsynced verse', 'lines': []}
         ))
+        page.route('**/api/track/AAAAAAAAAAA/lyrics', lambda route: route.fulfill(
+            json={'available': True, 'lines': [{'text': 'First line', 'start_ms': 0},
+                                               {'text': 'Next line', 'start_ms': 1000}]}
+        ))
         page.goto(origin + '/home')
-        page.wait_for_function("typeof window.openNowPlayingOverlay === 'function' && window.progress")
+        page.wait_for_function("typeof window.openNowPlayingOverlay === 'function' && window.progress && typeof window.warmNextTrack === 'function'")
         page.evaluate("""() => {
             window.stopSSE(); // Keep fixture polling from replacing the simulated next track.
             __appState._currentTrack = {video_id: 'AAAAAAAAAAA', title: 'Night drive'};
@@ -362,9 +366,13 @@ def test_desktop_now_playing_fullscreen(app_origin):
         expect(lyrics).to_be_hidden()
         expect(page.locator('#np-tab-lyrics')).to_be_enabled()
         expect(page.locator('#np-lyrics-lines')).to_have_text('Unsynced verse')
-        page.wait_for_function("!document.querySelector('.np-resizing')")
-        box = art.bounding_box()
-        assert abs(box['x'] + box['width'] / 2 - page.evaluate('innerWidth / 2')) < 2
+        # Chromium can composite the final transform a frame after the finish
+        # event. Measure the layout and viewport in the same rendering frame.
+        page.wait_for_function("""() => {
+            const box = document.getElementById('np-page-art').getBoundingClientRect();
+            return !document.querySelector('.np-resizing') &&
+                Math.abs(box.x + box.width / 2 - innerWidth / 2) < 2;
+        }""", timeout=3000)
         page.evaluate('document.exitFullscreen()')
         expect(page.get_by_role('button', name='Enter fullscreen')).to_be_focused()
         expect(page.locator('#np-queue-list')).to_be_visible()

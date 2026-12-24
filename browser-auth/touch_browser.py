@@ -1,10 +1,9 @@
 """Owner-leased X11 browser surface. No VNC or credential inspection."""
 import base64
-import io
 import subprocess
 import threading
-from PIL import ImageGrab
 
+TOOLBAR_HEIGHT = 86
 _lock = threading.Lock()
 KEYS = {'Enter':'Return', 'Backspace':'BackSpace', 'Tab':'Tab', 'Escape':'Escape',
         'ArrowLeft':'Left', 'ArrowRight':'Right', 'ArrowUp':'Up', 'ArrowDown':'Down'}
@@ -22,13 +21,21 @@ def geometry():
 
 def frame():
     with _lock:
-        _, g = geometry()
-        # Keep the native browser chrome out of the focused sign-in surface.
-        top = 86
-        image = ImageGrab.grab(xdisplay=None).crop((g['X'],g['Y']+top,g['X']+g['WIDTH'],g['Y']+g['HEIGHT']))
-        out=io.BytesIO();image.convert('RGB').save(out,format='JPEG',quality=75)
-        return {'image':'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode(),
-                'width':image.width,'height':image.height}
+        window, g = geometry()
+        width, height = g['WIDTH'], g['HEIGHT'] - TOOLBAR_HEIGHT
+        if width <= 0 or height <= 0 or not window.isdecimal() or int(window) == 0:
+            raise ValueError('Invalid browser window')
+        # Capture only this window below its toolbar. Keep sign-in frames in
+        # memory and never fall back to capturing the desktop on failure.
+        image = subprocess.check_output(
+            ['maim', '-u', '-f', 'jpg', '-m', '8', '-i', window,
+             '-g', f'{width}x{height}+0+{TOOLBAR_HEIGHT}'],
+            stderr=subprocess.DEVNULL, timeout=3,
+        )
+        if not image.startswith(b'\xff\xd8') or not image.endswith(b'\xff\xd9'):
+            raise ValueError('Invalid browser frame')
+        return {'image': 'data:image/jpeg;base64,' + base64.b64encode(image).decode(),
+                'width': width, 'height': height}
 
 
 def input_event(data):
@@ -37,9 +44,9 @@ def input_event(data):
         window,g=geometry()
         if kind == 'click':
             x,y=data.get('x'),data.get('y')
-            if type(x) is not int or type(y) is not int or not (0 <= x < g['WIDTH'] and 0 <= y < g['HEIGHT']-86):
+            if type(x) is not int or type(y) is not int or not (0 <= x < g['WIDTH'] and 0 <= y < g['HEIGHT']-TOOLBAR_HEIGHT):
                 raise ValueError('Invalid pointer')
-            run('mousemove','--window',window,x,y+86);run('click','1')
+            run('mousemove','--window',window,x,y+TOOLBAR_HEIGHT);run('click','1')
         elif kind == 'text':
             text=data.get('text')
             if not isinstance(text,str) or not 0 < len(text) <= 1024 or '\x00' in text:

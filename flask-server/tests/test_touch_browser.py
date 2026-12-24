@@ -1,7 +1,6 @@
 """Validate the remote browser input boundary without launching X11."""
 import importlib.util,sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock,patch
 import unittest
 
@@ -13,9 +12,36 @@ class TouchInputTests(unittest.TestCase):
     def setUp(self):
         path=Path(__file__).resolve().parents[2]/'browser-auth'/'touch_browser.py'
         spec=importlib.util.spec_from_file_location('touch_browser_test',path);self.module=importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules,{'PIL':SimpleNamespace(ImageGrab=Mock())}):spec.loader.exec_module(self.module)
+        spec.loader.exec_module(self.module)
         self.module.geometry=Mock(return_value=('window',{'WIDTH':480,'HEIGHT':900,'X':0,'Y':0}))
         self.module.run=Mock()
+
+    def test_frame_is_scoped_to_window_and_uses_same_toolbar_offset_as_clicks(self):
+        self.module.geometry.return_value = ('42', {'WIDTH':480, 'HEIGHT':900, 'X':-8, 'Y':10})
+        with patch.object(self.module.subprocess, 'check_output', return_value=b'\xff\xd8\xff\xd9') as capture:
+            self.assertEqual(self.module.frame(), {
+                'image': 'data:image/jpeg;base64,/9j/2Q==', 'width':480, 'height':814,
+            })
+        capture.assert_called_once_with(
+            ['maim', '-u', '-f', 'jpg', '-m', '8', '-i', '42', '-g', '480x814+0+86'],
+            stderr=self.module.subprocess.DEVNULL, timeout=3,
+        )
+
+    def test_unusable_window_never_captures_the_desktop(self):
+        with patch.object(self.module.subprocess, 'check_output') as capture:
+            for window, width, height in [('0', 480, 900), ('x', 480, 900), ('42', 0, 900), ('42', 480, 86)]:
+                self.module.geometry.return_value = (window, {'WIDTH':width, 'HEIGHT':height})
+                with self.assertRaises(ValueError):
+                    self.module.frame()
+            capture.assert_not_called()
+
+    def test_failed_or_truncated_frame_has_no_desktop_fallback(self):
+        self.module.geometry.return_value = ('42', {'WIDTH':480, 'HEIGHT':900})
+        with patch.object(self.module.subprocess, 'check_output', return_value=b'\xff\xd8') as capture:
+            with self.assertRaises(ValueError):
+                self.module.frame()
+            self.assertEqual(capture.call_count, 1)
+
     def test_input_text_is_an_argument_not_a_shell_command(self):
         text='$(do-not-execute) --literal `text`'
         self.module.input_event({'type':'text','text':text})

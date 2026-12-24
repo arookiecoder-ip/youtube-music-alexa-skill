@@ -7,10 +7,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1
 
 RUN apt-get update \
-    && apt-get install -y --only-upgrade apt libapt-pkg6.0 \
+    && apt-get install -y --only-upgrade apt libapt-pkg6.0 libc6 libc-bin login passwd \
         libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
     && apt-get install -y --no-install-recommends \
-    chromium chromium-sandbox xvfb openbox xdotool gosu ca-certificates fonts-liberation \
+    chromium chromium-sandbox xvfb openbox xdotool maim gosu ca-certificates fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

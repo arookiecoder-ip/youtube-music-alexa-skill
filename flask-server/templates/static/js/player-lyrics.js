@@ -120,7 +120,10 @@
         { transformOrigin: '0 0', transform: `translate(${before.left - after.left}px, ${before.top - after.top}px) scale(${before.width / after.width})` },
         { transformOrigin: '0 0', transform: 'none' }
       ], { duration: 420, easing: 'cubic-bezier(.22,1,.36,1)' });
-      coverMotion.onfinish = () => section.classList.remove('np-resizing');
+      // A previous motion may have queued its finish event before a track change.
+      coverMotion.onfinish = event => {
+        if (event.target === coverMotion) section.classList.remove('np-resizing');
+      };
     } else {
       section.classList.remove('np-resizing');
     }
