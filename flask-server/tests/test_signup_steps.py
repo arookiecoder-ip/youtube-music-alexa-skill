@@ -1,4 +1,6 @@
 """Email ownership must be proven before an account can be created."""
+from pathlib import Path
+
 from test_signup_switch import SignupSwitchTestBase, PASSWORD
 
 
@@ -14,15 +16,26 @@ class SignupStepsTests(SignupSwitchTestBase):
         self.assertEqual(response.status_code, 303, response.text)
         self.assertFalse(self.accounts.find_user_by_email('new@example.test'))
 
+    def test_navigation_transition_is_limited_to_signup_steps(self):
+        self.assertIn('signup-transitions.css', self.client.get('/signup').text)
+        recovery = self.client.get('/forgot-password')
+        self.assertEqual(recovery.status_code, 200)
+        self.assertNotIn('signup-transitions.css', recovery.text)
+        css = Path(__file__).resolve().parents[1] / 'templates/static/css'
+        self.assertNotIn('@view-transition', (css / 'account-design.css').read_text())
+        self.assertIn('@view-transition', (css / 'signup-transitions.css').read_text())
+
     def test_complete_flow_and_single_use(self):
         self.begin()
         code_page = self.client.get('/signup').text
         self.assertIn('Verification code', code_page)
+        self.assertIn('signup-transitions.css', code_page)
         self.assertIn('data-signup-step="code"', code_page)
         self.assertIn('class="signup-actions"', code_page)
         self.assertEqual(self.post('code', code=self.newest_code()).status_code, 303)
         details_page = self.client.get('/signup').text
         self.assertIn('Repeat the password', details_page)
+        self.assertIn('signup-transitions.css', details_page)
         self.assertIn('data-signup-step="details"', details_page)
         values = dict(username='newuser', password=PASSWORD, confirm_password=PASSWORD)
         response = self.post('details', **values)

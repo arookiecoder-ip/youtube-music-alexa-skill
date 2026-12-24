@@ -1,0 +1,18 @@
+/* Navigation transitions apply only to the steps of the signup form. */
+.signup-flow { animation: signup-enter 320ms ease-out both; }
+@keyframes signup-enter {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .signup-flow { animation: none; }
+}
+@view-transition { navigation: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  body:has(.signup-flow) main { view-transition-name: signup-card; }
+  ::view-transition-old(signup-card) { animation: signup-leave 180ms ease-in both; }
+  ::view-transition-new(signup-card) { animation: signup-enter 320ms ease-out both; }
+}
+@keyframes signup-leave {
+  to { opacity: 0; transform: translateY(-8px); }
+}

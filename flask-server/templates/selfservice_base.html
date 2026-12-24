@@ -9,6 +9,9 @@
 <link rel="stylesheet" href="{{ asset_url('css/signin.css') }}">
 <link rel="stylesheet" href="{{ asset_url('css/account.css') }}">
 <link rel="stylesheet" href="{{ asset_url('css/account-design.css') }}">
+{% if signup_step is defined %}
+<link rel="stylesheet" href="{{ asset_url('css/signup-transitions.css') }}">
+{% endif %}
 </head>
 {# The door pages: plain HTML form POSTs, so they work with JavaScript turned
    off. selfservice.js only adds the password meter and double-submit guard, and

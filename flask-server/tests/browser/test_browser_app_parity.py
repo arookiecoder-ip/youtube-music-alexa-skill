@@ -105,6 +105,9 @@ def test_optional_language_menu(app_origin,width):
         page.route('**/api/track/BBBBBBBBBBB/lyrics',lambda route:route.fulfill(json={'available':False,'text':'','lines':[]}))
         page.route('**/audio/?**',lambda route:route.fulfill(json={'audio_tracks':[{'id':'en','display_name':'English'},{'id':'hi','display_name':'Hindi'}],'selected':'en'}))
         page.evaluate("""() => {
+            // A late now-playing poll for fixture track A would close the
+            // language dialog just as it should on a real track change.
+            window.stopSSE();
             __appState._currentTrack={video_id:'BBBBBBBBBBB'};
             dispatchEvent(new CustomEvent('musicbox:track'));
         }""")
