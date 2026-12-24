@@ -5,8 +5,7 @@ COPY youtube-stream/package*.json ./
 RUN npm ci --omit=dev --ignore-scripts
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
 RUN apt-get update \
-    && apt-get install -y --only-upgrade apt libapt-pkg6.0 libc6 libc-bin login passwd \
-        libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates libstdc++6 ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 10001 musicbox && useradd -u 10001 -g musicbox -m musicbox && mkdir -p /data /app/alexa_cookies && chown -R musicbox:musicbox /data /app
 ENV YOUTUBE_STREAMING=1

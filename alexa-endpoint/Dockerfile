@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
-RUN apt-get update && apt-get install -y --only-upgrade libc6 libc-bin login passwd && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 10001 musicbox && useradd -u 10001 -g musicbox musicbox && mkdir /state && chown musicbox:musicbox /state
 WORKDIR /app
 COPY alexa-endpoint/requirements.lock ./requirements.lock
