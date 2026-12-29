@@ -6,6 +6,7 @@ from flask import request
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import time
 
@@ -58,6 +59,15 @@ def register_skill_radio_routes(app, runtime):
                                 allow_continuation=bool(queue and current_index == len(queue) - 1 and not item and request.args.get('loop') != '1'))
                 if request.args.get('validate'):
                     response['valid'] = permitted and request.args['validate'] == decision_id
+                    # Remember the exact token sent to the Echo, including its
+                    # skill-window index and account binding. If Started is lost,
+                    # the next NearlyFinished must still match this occurrence.
+                    queued_token = request.args.get('queued_token', '')
+                    pending = runtime._now_playing.get('_alexa_pending') or {}
+                    if response['valid'] and item and queued_token and pending.get('decision_id') == decision_id:
+                        pattern = r'[0-9]{1,6}\|' + re.escape(item['video_id']) + r'\|q' + decision_id + r'(?:\|b[0-9a-f]{64})?'
+                        if re.fullmatch(pattern, queued_token):
+                            pending['queued_token'] = queued_token
                 elif permitted:
                     if request.args.get('sample_at'):
                         try:

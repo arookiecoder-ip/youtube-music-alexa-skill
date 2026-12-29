@@ -77,6 +77,22 @@ class Streaming(unittest.TestCase):
         relay=self.stream.open(VID)
         self.assertEqual(self.stream.resolve.call_args.kwargs,{'refresh':True});relay.close()
 
+    def test_connection_reset_before_headers_retries_the_same_initial_range(self):
+        part = Upstream(b'5678901', status=206, headers={'Content-Range': 'bytes 5-11/12'})
+        self.opener.open.side_effect = [ConnectionResetError(), part]
+        relay = self.stream.open(VID, byte_range='bytes=5-11')
+        self.assertEqual(b''.join(relay.chunks()), b'5678901')
+        self.assertEqual([call.args[0].get_header('Range') for call in self.opener.open.call_args_list],
+                         ['bytes=5-11', 'bytes=5-11'])
+        self.assertEqual(self.stream.snapshot()['active_streams'], 0)
+
+    def test_connection_retry_is_bounded_and_releases_the_slot(self):
+        self.opener.open.side_effect = TimeoutError()
+        with self.assertRaises(StreamError):
+            self.stream.open(VID)
+        self.assertEqual(self.opener.open.call_count, 2)
+        self.assertEqual(self.stream.snapshot()['active_streams'], 0)
+
     def test_auth_error_after_refresh_does_not_loop_or_leak_slot(self):
         self.opener.open.side_effect=lambda *a,**k: (_ for _ in ()).throw(HTTPError(MEDIA['url'],403,'private',{},io.BytesIO()))
         with self.assertRaises(StreamError):self.stream.open(VID)

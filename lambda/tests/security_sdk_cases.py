@@ -257,6 +257,53 @@ class SecurityCases(unittest.TestCase):
         updated = next(iter(self.rows.values()))['amazon-user']
         self.assertEqual(updated['playback_info']['offset_in_ms'], 9000)
 
+    def test_retried_start_and_late_callbacks_do_not_break_the_next_enqueue(self):
+        self.invoke()
+        bucket = next(iter(self.rows.values()))['amazon-user']
+        a, b, c = 'A'*11, 'B'*11, 'C'*11
+        old = '0|' + a + '|attempt|b' + self.binding
+        current = '1|' + b + '|q' + 'f'*24 + '|b' + self.binding
+        bucket['playlist'] = [dict(title=v, artist='Artist', video_id=v, thumbnail=None) for v in (a, b, c)]
+        bucket['playback_info'].update(play_order=[0, 1, 2], current_token=old, next_stream_enqueued=True)
+
+        def callback(kind, token):
+            event = self.event()
+            event['request'] = dict(type='AudioPlayer.Playback' + kind, requestId='event-' + kind,
+                                    timestamp='2026-11-11T00:00:00Z', token=token, offsetInMilliseconds=0)
+            if kind == 'Failed':
+                event['request']['error'] = dict(type='MEDIA_ERROR_UNKNOWN', message='interrupted')
+            return self.invoke(event)['response'].get('directives', [])
+
+        def backend(handler, path, params):
+            if path == 'api/alexa/identity':
+                return {'binding': self.binding}, None
+            if path == 'get_stream':
+                return {'audio_url': 'https://music.example/audio'}, None
+            if path == 'next_track':
+                return dict(authoritative=True, permitted=True, valid=True, decision_id='e'*24,
+                            track=bucket['playlist'][2]), None
+            raise AssertionError(path)
+
+        self.identity.side_effect = backend
+        with patch.object(player, '_notify_server', return_value={'ignored': 'duplicate queued start'}) as notify:
+            self.assertFalse(callback('Started', current))
+            self.assertFalse(callback('Finished', old))
+            self.assertFalse(callback('Failed', old))
+            notify.assert_called_once()
+            directives = callback('NearlyFinished', current)
+            self.assertEqual(len(directives), 1)
+            self.assertEqual(directives[0]['playBehavior'], 'ENQUEUE')
+            stream = directives[0]['audioItem']['stream']
+            self.assertEqual(stream['expectedPreviousToken'], current)
+            self.assertEqual(stream['token'], '2|' + c + '|q' + 'e'*24 + '|b' + self.binding)
+            self.assertEqual(self.identity.call_args.args[2]['queued_token'], stream['token'])
+            self.assertFalse(callback('Started', current))
+            self.assertFalse(callback('NearlyFinished', current))
+            self.assertFalse(callback('Failed', stream['token']))
+            self.assertEqual(notify.call_args.args[1], 'failed')
+            self.assertEqual(notify.call_args.kwargs['video_id'], c)
+            self.assertEqual(callback('Failed', current), [{'type': 'AudioPlayer.Stop'}])
+
     def test_linking_does_not_read_or_rewrite_previous_persistence(self):
         event = self.event('LinkAccountIntent')
         event['request']['intent']['slots'] = {'pairCode': {'name': 'pairCode', 'value': '12345678'}}

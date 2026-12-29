@@ -19,6 +19,82 @@ class AlexaQueueRevisionTests(NextTrackBase):
     def decision(self, **extra):
         return self.client.get('/next_track/', query_string=dict(after='A', token='0|A|attempt', protocol='2', key=server.API_KEY, **extra)).json
 
+    def test_lost_started_preserves_exact_token_and_duplicate_queue_position(self):
+        a, b, c = 'A'*11, 'B'*11, 'C'*11
+        self._set_queue([_meta(b), _meta(a), _meta(b), _meta(c)], current_index=1)
+        previous = '1|' + a + '|attempt'
+        server._now_playing.update(alexa_token=previous, playing=True, playback_confirmed=True)
+        params = dict(after=a, token=previous, protocol='2', key=server.API_KEY)
+        decision = self.client.get('/next_track/', query_string=params).json['decision_id']
+        token = '27|' + b + '|q' + decision + '|b' + 'd'*64
+        validated = self.client.get('/next_track/', query_string=dict(
+            params, validate=decision, queued_token=token)).json
+        self.assertTrue(validated['valid'])
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next', None), mock.patch.object(server, '_notify_sse'), \
+                mock.patch.object(server, '_record_listen'), mock.patch.object(server, '_bg_thread'), \
+                mock.patch.object(server.time, 'sleep'), mock.patch.object(server._youtube_stream_for(), 'resolve'), \
+                mock.patch.object(server, '_schedule_play_dispatch') as play:
+            server._playback_revision_state.prefetched_next = dict(video_id=b, delivered=True, at=server.time.time(), owner=server._prefetch_owner_locked())
+            server._now_playing.update(playing=False, _alexa_finished_token=previous)
+            server._promote_after_finish(a)
+            play.assert_not_called()
+            self.assertEqual(server._now_playing['queue_index'], 2)
+            self.assertEqual(server._now_playing['alexa_token'], token)
+            self.assertEqual(server._reconcile_buffered_alexa_start(token)['ignored'], 'duplicate queued start')
+            result = self.client.get('/next_track/', query_string=dict(params, after=b, token=token)).json
+            self.assertEqual(result['track']['video_id'], c)
+
+    def test_previous_attempts_prefetch_cannot_hide_a_missing_enqueue(self):
+        a, b = 'A'*11, 'B'*11
+        self._set_queue([_meta(a), _meta(b)])
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next', None), mock.patch.object(server, '_notify_sse'), \
+                mock.patch.object(server.time, 'sleep'), mock.patch.object(server._youtube_stream_for(), 'resolve'), \
+                mock.patch.object(server, '_schedule_play_dispatch') as play:
+            server._playback_revision_state.prefetched_next = dict(video_id=b, delivered=True, at=server.time.time(), owner=server._prefetch_owner_locked())
+            server._now_playing.update(playing=False, alexa_intent_at=11, _alexa_finished_token='0|A|attempt')
+            server._promote_after_finish(a)
+            play.assert_called_once()
+            self.assertEqual(play.call_args.args, (self.SERIAL, b))
+
+    def test_slow_successor_get_does_not_trigger_a_duplicate_play(self):
+        a, b = 'A'*11, 'B'*11
+        self._set_queue([_meta(a), _meta(b)])
+        key = (b, 10, 'owner1')
+        server._now_playing.update(playing=False, _alexa_finished_token='0|A|attempt', _echo_opening={key: 1})
+        def complete_stream(delay):
+            if delay == server.PLAYBACK_CONFIRM_POLL_INTERVAL:
+                server._now_playing['_echo_opening'].clear()
+                server._playback_revision_state.prefetched_next = dict(video_id=b, delivered=True, at=server.time.time(), owner=server._prefetch_owner_locked())
+        with mock.patch.object(server._playback_revision_state, 'prefetched_next', None), mock.patch.object(server, '_notify_sse'), \
+                mock.patch.object(server, '_record_listen'), mock.patch.object(server, '_bg_thread'), \
+                mock.patch.object(server.time, 'sleep', side_effect=complete_stream), \
+                mock.patch.object(server, '_schedule_play_dispatch') as play:
+            server._promote_after_finish(a)
+            play.assert_not_called()
+            self.assertEqual(server._now_playing['video_id'], b)
+
+    def test_finished_cannot_pause_successor_that_started_during_volume_update(self):
+        decision = self.decision()
+        def start(*args, **kwargs):
+            result = server._reconcile_buffered_alexa_start('1|B|q' + decision['decision_id'])
+            self.assertTrue(result['accepted'])
+        with mock.patch.object(server, '_record_volume_state', side_effect=start), \
+                mock.patch.object(server, '_bg_thread') as worker:
+            response = self.client.post('/alexa/state_event/?key=' + server.API_KEY, json={
+                'event': 'finished', 'token': '0|A|attempt', 'volume': 40})
+        self.assertEqual(response.json['ignored'], 'superseded finish')
+        worker.assert_not_called()
+        self.assertTrue(server._now_playing['playing'])
+        self.assertEqual(server._now_playing['video_id'], 'B')
+
+    def test_tail_edit_does_not_invoke_echo_when_next_song_is_already_buffered(self):
+        decision = self.decision()['decision_id']
+        self.decision(validate=decision, queued_token='1|B|q' + decision)
+        self._set_queue([_meta('A'), _meta('B'), _meta('D')])
+        with mock.patch.object(server.threading, 'Timer') as timer:
+            server._schedule_alexa_queue_sync()
+        timer.assert_not_called()
+
     def test_voice_shuffle_commits_occurrences_and_invalidates_buffered_track(self):
         decision = self.decision()['decision_id']
         def post(**change):

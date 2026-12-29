@@ -822,6 +822,15 @@ class YouTubeStream:
                         raise media_denied() from None
                     raise StreamError('upstream_rate_limited' if status == 429 else 'upstream_error',
                                       416 if status == 416 else 503 if status == 429 else 502) from None
+                except (OSError, http.client.HTTPException):
+                    # A connection reset before receiving HTTP headers has no
+                    # response body for _RecoveringAudio to resume. Retry the
+                    # initial range once, before exposing anything to the Echo.
+                    if upstream is not None:
+                        upstream.close()
+                        upstream = None
+                    if attempt:
+                        raise
             raise StreamError()
         except Exception as error:
             if upstream:

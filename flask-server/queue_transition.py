@@ -1,89 +1,60 @@
 """Delivery-aware queue promotion, neighbors and extension."""
 
 import asyncio
-import sys
 import time
 
 
 def build_queue_transition(runtime):
-    def _promote_next_track(reason, position_ms=0):
-        """Fallback when the Lambda's PlaybackStarted webhook is lost: the Echo has
-        started the next (pre-buffered) track but the server never heard about it,
-        so the now-playing card would stay wedged on the finished song.
-
-        Only promotes when there is real evidence the Echo buffered the next
-        track (a /proxy/ hit for another video_id while the finished track was
-        still current — see proxy_stream's _prefetched_next bookkeeping). Without
-        that evidence the Echo most likely went idle because PlaybackNearlyFinished
-        never ENQUEUEd anything, and blindly advancing to queue[idx+1] as playing
-        creates a split-brain: the website shows playing while the Echo is silent
-        (observed 2026-09-19: E_SbwSe15y0 finished naturally, no /next_track/,
-        no /proxy/ for go-j1EpaGVo, yet the card flipped to it as playing).
-        In that case stay stopped on the finished track and return False."""
+    def _promote_next_track(reason, position_ms=0, relevant_locked=None):
+        """Recover a missing Started only for the live successor with delivered audio."""
         with runtime._np_lock:
-            queue = list(runtime._now_playing.get('queue') or [])
-            cur_id = runtime._now_playing.get('video_id')
-            pf = dict(runtime._playback_revision_state.prefetched_next) if runtime._playback_revision_state.prefetched_next else None
-            if pf and 'owner' in pf and pf['owner'] != runtime._prefetch_owner_locked():
-                pf = None
-            pending = runtime._now_playing.get('_alexa_pending')
-            if pending and pending.get('current_video') == cur_id and pf:
-                expected = runtime._resolve_next_track(queue, cur_id, runtime._now_playing.get('queue_index'))
-                if expected is None and pending.get('loop') and queue and runtime._now_playing.get('queue_index') == len(queue) - 1:
-                    expected = queue[0]
-                if not expected or pf.get('video_id') != expected.get('video_id'):
-                    return False
-        next_item = None
-        next_idx = -1
-        if pf and pf.get('delivered') is True and pf.get('video_id') and pf['video_id'] != cur_id \
-                and time.time() - pf.get('at', 0) < runtime._PREFETCH_MAX_AGE:
-            vid = pf['video_id']
-            next_idx = next((i for i, it in enumerate(queue)
-                             if it.get('video_id') == vid), -1)
-            with runtime._np_lock:
-                dirty = bool(runtime._now_playing.get('queue_web_dirty'))
-                current_index = runtime._now_playing.get('queue_index')
-            if dirty:
-                desired = runtime._resolve_next_track(queue, cur_id, current_index)
-                if desired is None and pending and pending.get('loop') and queue and current_index == len(queue)-1:
-                    desired = queue[0]
-                if not desired or desired.get('video_id') != vid:
-                    return False
-            next_item = queue[next_idx] if next_idx >= 0 else {'video_id': vid}
-        else:
-            # No evidence the Echo ever fetched the next audio — it is idle, not
-            # silently playing queue[idx+1]. Leave the finished track selected as
-            # stopped so the website matches the device.
-            runtime.logger.warning(
-                "[np] not promoting (%s): no /proxy/ prefetch for a next track "
-                "(current=%r); staying stopped instead of guessing queue[idx+1]",
-                reason, cur_id)
-            return False
-        if not next_item or next_item.get('video_id') == cur_id:
-            return False
-        vid = next_item['video_id']
-        sys.stderr.write(f"[np] promote next ({reason}): {vid} {next_item.get('title', '?')!r}\n")
-        sys.stderr.flush()
-        fields = dict(playing=True, video_id=vid, position_ms=max(0, int(position_ms)),
-                      playback_confirmed=True, queue_index=next_idx)
-        if next_item.get('title'):
-            fields.update(title=next_item['title'], artist=next_item.get('artist', ''),
-                          thumbnail=next_item.get('thumbnail', ''),
-                          duration_ms=next_item.get('duration_ms', 0))
-        runtime._update_now_playing(**fields)
-        with runtime._np_lock:
-            if runtime._playback_revision_state.prefetched_next and runtime._playback_revision_state.prefetched_next.get('video_id') == vid:
-                runtime._playback_revision_state.prefetched_next = None
-        # This path exists because the real 'started' webhook for this track never
-        # arrived — it's still a genuine new track starting, just detected late,
-        # so it must be recorded the same as any other listen (blank metadata here
-        # gets backfilled once the lookup below lands, same as the webhook path).
+            if relevant_locked is not None and not relevant_locked():
+                return False
+            pf = runtime._playback_revision_state.prefetched_next
+            output = runtime._playback_output.snapshot()
+            if (not pf or output['playback_output'] != 'alexa'
+                    or time.time() - pf.get('at', 0) >= runtime._PREFETCH_MAX_AGE):
+                return False
+            if not pf.get('delivered') or ('owner' in pf and pf['owner'] != runtime._prefetch_owner_locked()):
+                return False
+            next_item = runtime._echo_successor_locked()
+            if not next_item or next_item.get('video_id') != pf['video_id']:
+                return False
+            vid = next_item['video_id']
+            queue = runtime._now_playing['queue']
+            next_idx = next(i for i, item in enumerate(queue) if item is next_item)
+            pending = runtime._now_playing.get('_alexa_pending') or {}
+            if (pending.get('queued_token') and pending.get('next_video') == vid
+                    and pending.get('current_video') == runtime._now_playing.get('video_id')
+                    and pending.get('token') == runtime._now_playing.get('alexa_token')
+                    and pending.get('intent_at') == runtime._now_playing.get('alexa_intent_at')
+                    and pending.get('output_token') == output['output_token']):
+                runtime._now_playing['alexa_token'] = pending['queued_token']
+                decision = runtime._alexa_queue_decisions.get(pending['decision_id'])
+                if decision:
+                    decision['started'] = True
+            # Commit under the same lock as the checks. A pause or selection
+            # must not get overwritten between checking and promoting the track.
+            now = time.time()
+            runtime._now_playing.update(playing=True, video_id=vid, queue_index=next_idx,
+                position_ms=max(0, int(position_ms)), started_at=now, updated_at=now,
+                _last_playback_activity_at=now, playback_confirmed=True, playback_processing=False,
+                playback_revision=int(runtime._now_playing.get('playback_revision', 0)) + 1,
+                title=next_item.get('title', ''), artist=next_item.get('artist', ''),
+                artists=next_item.get('artists') or [], thumbnail=next_item.get('thumbnail', ''),
+                duration_ms=next_item.get('duration_ms', 0))
+            runtime._now_playing.pop('_alexa_finished_token', None)
+            runtime._playback_revision_state.prefetched_next = None
+            runtime._bump_playback_generation()
+        runtime.logger.info('[np] recovered buffered successor %s (%s)', vid, reason)
+        runtime._notify_sse()
         runtime._record_listen(vid, next_item.get('title', ''), next_item.get('artist', ''),
                        runtime._thumbnail_url(next_item.get('thumbnail')))
         if not next_item.get('title'):
             runtime._bg_thread(runtime._lookup_and_update_np, args=(vid,))
         runtime._bg_thread(runtime._refresh_radio_queue, args=(vid,))
         return True
+
 
     def _check_track_overrun():
         """Heartbeat watchdog: playing+confirmed but the position ran well past the
@@ -118,10 +89,18 @@ def build_queue_transition(runtime):
                     and (runtime._now_playing.get('alexa_token') or '') == expected_token
                     and runtime._now_playing.get('_alexa_finished_token') == expected_token
                     and output['playback_output'] == 'alexa' and output['output_token'] == expected_output)
-        with runtime._np_lock:
-            if not relevant_locked():
-                return
-        if runtime._promote_next_track('finished, no started webhook', position_ms=int(runtime._FINISH_PROMOTE_DELAY * 1000)):
+        # A cold next stream may still be opening when Finished arrives.
+        # Allow up to one normal startup timeout before trying another Play.
+        for _ in range(int(runtime.PLAYBACK_CONFIRM_TIMEOUT / runtime.PLAYBACK_CONFIRM_POLL_INTERVAL)):
+            with runtime._np_lock:
+                if not relevant_locked():
+                    return
+                target = runtime._echo_successor_locked()
+                if not target or not runtime._echo_opening_locked(target['video_id']):
+                    break
+            time.sleep(runtime.PLAYBACK_CONFIRM_POLL_INTERVAL)
+        if runtime._promote_next_track('finished, no started webhook', position_ms=int(runtime._FINISH_PROMOTE_DELAY * 1000),
+                               relevant_locked=relevant_locked):
             return
         with runtime._np_lock:
             if not relevant_locked():

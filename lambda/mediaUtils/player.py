@@ -30,15 +30,6 @@ _QUEUE_BATCH = 75        # tracks fetched per window request/extension
 _MAX_STORED_TRACKS = 150  # hard bound on tracks kept in DynamoDB
 _KEEP_BEHIND = 25        # played tracks kept for "previous" before trimming
 
-# Tracks that start with less than this much remaining get their next stream
-# enqueued immediately at PlaybackStarted. Alexa only sends the
-# PlaybackNearlyFinished prompt when playback *crosses into* the final ~30s
-# window; a resume/seek that starts inside it never gets the prompt, so the
-# next track would never be queued and playback would stop at the end. Kept
-# above Alexa's threshold so the two paths overlap safely (the
-# next_stream_enqueued guard makes the later prompt a no-op).
-NEARLY_FINISHED_WINDOW_MS = 40000
-
 # A web resume arms the exact track+offset it is showing (kind='resume', peeked
 # -- never consumed -- by Controller.resume below). Only arms this fresh may
 # redirect a resume: long enough to cover the voice-command round-trip plus the
@@ -279,9 +270,8 @@ def _notify_server(handler_input, event: str, **extra):
         # is the matching correction signal (pause, or the Echo giving up on a
         # slow resume fetch): losing it leaves the website stuck showing
         # "playing" for silent audio until the user toggles pause/play by hand.
-        # Both get a slightly longer timeout and one retry; other events stay
-        # cheap. Re-delivering the same state event is harmless (idempotent).
-        _retryable = event in ('started', 'stopped')
+        # Finished also drives recovery when Alexa skipped NearlyFinished.
+        _retryable = event in ('started', 'stopped', 'finished')
         timeout = urllib3.Timeout(total=3.0 if _retryable else 2.0)
         # allowed_methods=None: retry POST too (urllib3 excludes it by default);
         # re-delivering the same state event is harmless.
@@ -829,7 +819,7 @@ class Api:
             return None, Exception(data.SERVICE_ISSUE)
 
     @staticmethod
-    def validate_next(handler_input, after, decision):
+    def validate_next(handler_input, after, decision, queued_token=None):
         if not decision.get('authoritative'):
             return True  # Older server compatibility; no protocol claim.
         if not decision.get('permitted') or not decision.get('decision_id'):
@@ -838,6 +828,7 @@ class Api:
         response, error = Api._get_json(handler_input, 'next_track', {
             'after': after, 'protocol': '2', 'token': info.get('current_token') or '',
             'validate': decision['decision_id'],
+            **({'queued_token': queued_token} if queued_token else {}),
             'loop': '1' if Attributes.get_playback_setting(handler_input).get('loop') else '0'})
         return not error and bool((response or {}).get('valid'))
 
@@ -945,15 +936,23 @@ class Controller:
             stream, error = Api.get_stream(handler_input, metadata.video_id)
         finally:
             info.update(saved_stream)
-        if error or not Api.validate_next(handler_input, current_video, decision):
+        if error:
             return handler_input.response_builder.response
+        # Staging determines the exact token sent for validation. Roll back
+        # the tentative window if a concurrent edit invalidates that token.
+        user = Attributes.get_user_attributes(handler_input)
+        previous = user['playlist'], info['play_order'], info['index']
         index = Controller._stage_next_track(handler_input, metadata, info.get('index', 0))
         if index is None:
+            return handler_input.response_builder.response
+        queued_token = scoped_token(handler_input, _make_token(index, metadata.video_id, 'q' + decision['decision_id']))
+        if not Api.validate_next(handler_input, current_video, decision, queued_token):
+            user['playlist'], info['play_order'], info['index'] = previous
             return handler_input.response_builder.response
         handler_input.response_builder.add_directive(PlayDirective(
             play_behavior=PlayBehavior.REPLACE_ENQUEUED,
             audio_item=AudioItem(stream=Stream(url=stream.audio_url,
-                token=scoped_token(handler_input, _make_token(index, metadata.video_id, 'q' + decision['decision_id'])),
+                token=queued_token,
                 offset_in_milliseconds=0), metadata=Attributes.get_audio_item_metadata(metadata))))
         info['next_stream_enqueued'] = True
         return handler_input.response_builder.response
@@ -1110,11 +1109,8 @@ class Controller:
     def enqueue_next_stream(handler_input: HandlerInput, allow_extension=True) -> bool:
         """Enqueue the next track in playback order (Alexa ENQUEUE directive).
 
-        Shared by the PlaybackNearlyFinished handler (Alexa's "nearly done"
-        prompt) and PlaybackStarted when a track resumes/seeks inside the final
-        ~40s — a stream that starts already inside the nearly-finished window
-        never gets that prompt, so without this the next track is never queued
-        and playback stops at the end of the current one.
+        Only PlaybackNearlyFinished can enqueue here. The server handles a
+        missing prompt at the finish boundary, including seeks near the end.
 
         Returns True iff a next stream was enqueued; False when there is
         nothing to enqueue (already enqueued, no playlist, window extension or
@@ -1223,10 +1219,10 @@ class Controller:
             # -----------------------------------------------------
 
             decision = playback_info.get('next_decision') or {}
-            if not Api.validate_next(handler_input, current_video_id, decision):
+            enqueue_token = scoped_token(handler_input, _make_token(enqueue_index, enqueue_video_id, ('q' + decision['decision_id']) if decision.get('decision_id') else None))
+            if not Api.validate_next(handler_input, current_video_id, decision, enqueue_token):
                 playback_info['next_stream_enqueued'] = False
                 return False
-            enqueue_token = scoped_token(handler_input, _make_token(enqueue_index, enqueue_video_id, ('q' + decision['decision_id']) if decision.get('decision_id') else None))
             # expected_previous_token must equal the stream Alexa is playing
             # right now. Reuse the exact token persisted when it started; fall
             # back to the bare video_id for legacy sessions predating the

@@ -246,6 +246,10 @@ def register_echo_event_routes(app, runtime):
                     return jsonify({'ok': True, 'ignored': 'stale playback token'})
             if event == 'finished' and not runtime._now_playing.get('playing'):
                 return jsonify({'ok': True, 'ignored': 'paused or already finished'})
+            if event == 'finished':
+                prev_video_id = runtime._now_playing.get('video_id')
+                finish_intent = runtime._now_playing.get('alexa_intent_at')
+                finish_output = output['output_token']
             if event in ('stopped', 'finished'):
                 incoming_video = body.get('video_id') or ''
                 if (incoming_video and runtime._valid_video_id(incoming_video) and incoming_video != runtime._now_playing.get('video_id') or
@@ -739,11 +743,15 @@ def register_echo_event_routes(app, runtime):
                 runtime._bg_thread(runtime._prewarm_queue_audio, args=(queue, idx))
         elif event == 'finished':
             with runtime._np_lock:
+                # Started, pause or a manual selection may have committed while
+                # we handled volume and timestamp metadata outside the lock.
+                if (not runtime._now_playing.get('playing') or runtime._now_playing.get('video_id') != prev_video_id
+                        or (runtime._now_playing.get('alexa_token') or '') != tracked_token
+                        or runtime._now_playing.get('alexa_intent_at') != finish_intent
+                        or runtime._playback_output.snapshot()['output_token'] != finish_output):
+                    return jsonify({'ok': True, 'ignored': 'superseded finish'})
                 runtime._now_playing['_alexa_finished_token'] = event_token
                 runtime._now_playing['_alexa_finished_at'] = time.time()
-                prev_video_id = runtime._now_playing.get('video_id')
-                finish_intent = runtime._now_playing.get('alexa_intent_at')
-                finish_output = runtime._playback_output.snapshot()['output_token']
                 runtime._now_playing.update(playing=False, updated_at=time.time(), _last_playback_activity_at=time.time())
                 runtime._now_playing['playback_revision'] = int(runtime._now_playing.get('playback_revision',0))+1
             runtime._notify_sse()

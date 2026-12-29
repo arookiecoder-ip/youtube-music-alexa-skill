@@ -20,32 +20,13 @@ def register_audio_routes(app, runtime):
         cap = request.args.get('cap')
         return hashlib.sha256(cap.encode()).digest() if cap else None
 
-    @app.route("/proxy/", methods=["GET"])
-    def proxy_stream():
-        video_id = request.args.get("video_id")
-        if not runtime._valid_video_id(video_id):
-            return runtime.error_response('missing or invalid "video_id"', 400)
-        if runtime._now_playing.get('_alexa_auth_blocked'):
-            return runtime.error_response('Alexa authentication failed. Reconnect Amazon or correct the skill settings before retrying.',
-                                  403, code='alexa_authentication_required')
-        output = runtime._playback_output.snapshot()
-        if output['playback_output'] == 'phone':
-            return runtime.error_response('Phone owns playback; stale Echo stream ignored.', 409)
-        if 'segment' in request.args:
-            if request.args.get('hls') != 'audio.m3u8' or not request.environ.get('musicbox.echo_capability'):
-                return runtime.error_response('Invalid segment request', 403)
-            playlist = runtime._echo_hls.get(runtime._audio_job_key(video_id), pin=True)
-            payload = playlist and playlist.segments.get(request.args['segment'])
-            if not payload:
-                return runtime.error_response('Segment expired', 410)
-            delivery = _stream_capability_digest()
-            segment = runtime.SegmentRelay(payload, lambda: runtime._echo_hls.first_delivery(playlist, delivery))
-            return runtime._serve_youtube_stream(video_id, confirm=True, cancellable=True, segment=segment)
-        runtime._playback_output.wait_released(output['output_token'])
+    def _observe_echo_get(video_id):
         # Track playback state. Check queue first for instant metadata.
         with runtime._np_lock:
             current_video_id = runtime._now_playing.get('video_id')
-            current_confirmed = bool(runtime._now_playing.get('playing') and runtime._now_playing.get('playback_confirmed'))
+            current_confirmed = bool(
+                runtime._now_playing.get('playing') and runtime._now_playing.get('playback_confirmed')
+                or '_alexa_finished_token' in runtime._now_playing)
         if video_id != current_video_id and current_confirmed:
             # The Echo is buffering the NEXT track while the current one plays.
             # Don't switch the card yet, but remember what it buffered: if the
@@ -94,14 +75,37 @@ def register_audio_routes(app, runtime):
                 runtime._bg_thread(runtime._lookup_and_update_np, args=(video_id,))
                 sys.stderr.write(f"[np] proxy metadata: new video_id={video_id} (not in queue, looking up)\n")
                 sys.stderr.flush()
-        else:
-            pass
         # Always look up duration if we don't have it yet. The queue and
         # find_stream_list paths set title/artist but never duration_ms, so
         # without this the progress bar has no total time.
         if not runtime._get_now_playing().get('duration_ms'):
             runtime._bg_thread(runtime._lookup_and_update_np, args=(video_id,))
         runtime._bg_thread(runtime._refresh_radio_queue, args=(video_id,))
+
+    @app.route("/proxy/", methods=["GET"])
+    def proxy_stream():
+        video_id = request.args.get("video_id")
+        if not runtime._valid_video_id(video_id):
+            return runtime.error_response('missing or invalid "video_id"', 400)
+        if runtime._now_playing.get('_alexa_auth_blocked'):
+            return runtime.error_response('Alexa authentication failed. Reconnect Amazon or correct the skill settings before retrying.',
+                                  403, code='alexa_authentication_required')
+        output = runtime._playback_output.snapshot()
+        if output['playback_output'] == 'phone':
+            return runtime.error_response('Phone owns playback; stale Echo stream ignored.', 409)
+        if 'segment' in request.args:
+            if request.args.get('hls') != 'audio.m3u8' or not request.environ.get('musicbox.echo_capability'):
+                return runtime.error_response('Invalid segment request', 403)
+            playlist = runtime._echo_hls.get(runtime._audio_job_key(video_id), pin=True)
+            payload = playlist and playlist.segments.get(request.args['segment'])
+            if not payload:
+                return runtime.error_response('Segment expired', 410)
+            delivery = _stream_capability_digest()
+            segment = runtime.SegmentRelay(payload, lambda: runtime._echo_hls.first_delivery(playlist, delivery))
+            return runtime._serve_youtube_stream(video_id, confirm=True, cancellable=True, segment=segment)
+        runtime._playback_output.wait_released(output['output_token'])
+        if request.method != 'HEAD':
+            _observe_echo_get(video_id)
         if request.args.get('hls') == 'audio.m3u8' and request.environ.get('musicbox.echo_capability'):
             playlist = runtime._echo_hls.get(runtime._audio_job_key(video_id), pin=True)
             if playlist:
@@ -273,6 +277,13 @@ def register_audio_routes(app, runtime):
                 # An old stream's later byte-range request must not confirm the
                 # replacement seek/resume merely because the video ID is unchanged.
                 allow_confirmation = False
+        opening = None
+        if allow_confirmation and request.method != 'HEAD' and segment is None:
+            # The signed URL can be ready before the upstream network opens.
+            with runtime._np_lock:
+                opening = runtime._now_playing.setdefault('_echo_opening', {})
+                key = (video_id, echo_intent, echo_output_token)
+                opening[key] = opening.get(key, 0) + 1
         stream_identity = runtime._current_identity()
         try:
             relay = segment or runtime._youtube_stream_for().open(video_id, method=request.method,
@@ -303,6 +314,12 @@ def register_audio_routes(app, runtime):
             if error.status == 503:
                 response.headers.setdefault('Retry-After', '2')
             return response
+        finally:
+            if opening is not None:
+                with runtime._np_lock:
+                    opening[key] -= 1
+                    if not opening[key]:
+                        del opening[key]
 
         def generate():
             # The body is iterated after the view returns, so re-bind the account this

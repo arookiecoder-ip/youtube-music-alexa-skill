@@ -56,6 +56,15 @@ with patch.object(player,'_notify_server',return_value=dict(ignored='superseded 
 assert info==before,info
 expand.assert_not_called()
 assert not response.directives,response
+
+# B can start before A's Finished arrives. B consumed A's queued slot.
+info['next_stream_enqueued'] = True
+info['next_decision'] = dict(decision_id='old')
+with patch.object(player,'_notify_server',return_value=dict(ok=True)), patch.object(player.Controller,'expand_radio_queue'):
+    namespace['handle'](None,hi)
+assert info['current_token']=='1|B|qold' and not info['next_stream_enqueued'],info
+assert 'next_decision' not in info
+assert info['offset_in_ms']==0,info
 '''
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
         result = subprocess.run([sys.executable, '-c', code], cwd=root, capture_output=True, text=True, timeout=15)

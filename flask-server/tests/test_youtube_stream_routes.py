@@ -23,6 +23,43 @@ class StreamRoutes(unittest.TestCase):
             patch=mock.patch.object(server._youtube_stream_for(),name,value);patch.start();self.addCleanup(patch.stop)
         self.addCleanup(self.relay.close)
 
+    def test_watchdog_waits_for_echo_open_even_after_url_preparation(self):
+        def opened(*args, **kwargs):
+            self.assertTrue(server._download_in_progress(VID))
+            server._now_playing['alexa_intent_at'] = 11
+            self.assertFalse(server._download_in_progress(VID))
+            return self.relay
+        server._youtube_stream_for().open.side_effect = opened
+        with server.app.test_request_context('/proxy/?video_id='+VID), \
+                mock.patch.dict(server._now_playing, video_id=VID, alexa_intent_at=10), \
+                mock.patch.object(server._audio_jobs, 'contains', return_value=False):
+            response = server._serve_youtube_stream(VID, confirm=True)
+            response.close()
+            self.assertFalse(server._now_playing['_echo_opening'])
+
+    def test_failed_get_and_head_probe_are_not_buffered_successors(self):
+        with mock.patch.dict(server._now_playing, video_id='AAAAAAAAAAA', playing=True,
+                             playback_confirmed=True), mock.patch.object(server._playback_revision_state, 'prefetched_next', None), \
+                mock.patch.object(server, '_bg_thread'):
+            response = self.client.head('/proxy/?video_id='+VID, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(server._playback_revision_state.prefetched_next)
+            server._youtube_stream_for().open.side_effect = StreamError('resolve_timeout')
+            response = self.client.get('/proxy/?video_id='+VID, headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertFalse((server._playback_revision_state.prefetched_next or {}).get('delivered'))
+            self.assertFalse(server._now_playing['_echo_opening'])
+
+    def test_next_get_between_finished_and_started_preserves_predecessor(self):
+        with mock.patch.dict(server._now_playing, video_id='AAAAAAAAAAA', playing=False,
+                             _alexa_finished_token='old', alexa_token='old'), \
+                mock.patch.object(server._playback_revision_state, 'prefetched_next', None), mock.patch.object(server, '_bg_thread'):
+            response = self.client.get('/proxy/?video_id='+VID, headers=self.headers)
+            self.assertTrue(response.data.startswith(b'audio'))
+            response.close()
+            self.assertEqual(server._now_playing['video_id'], 'AAAAAAAAAAA')
+            self.assertEqual(server._playback_revision_state.prefetched_next['video_id'], VID)
+
     def test_next_prefetch_is_evidence_only_after_audio_bytes_are_delivered(self):
         evidence = {'video_id':VID, 'delivered':False}
         with server.app.test_request_context('/proxy/?video_id='+VID), \

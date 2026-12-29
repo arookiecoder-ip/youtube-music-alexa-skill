@@ -626,6 +626,13 @@ class PlaybackStartedEventHandler(AbstractRequestHandler):
         playback_info = player.Attributes.get_playback_info(handler_input)
         before_start = dict(playback_info)
         playback_info["index"] = player.Attributes.get_calculated_index(handler_input)
+        # Started can arrive before the previous Finished, or without it.
+        # A new token consumed the queued slot. A duplicate Started must
+        # preserve any successor already queued for this same occurrence.
+        if playback_info.get("current_token") != handler_input.request_envelope.request.token:
+            playback_info["next_stream_enqueued"] = False
+            playback_info.pop("next_decision", None)
+            playback_info["offset_in_ms"] = player.Attributes.get_offset_in_ms(handler_input) or 0
         # Remember the exact token Alexa is now playing so the next ENQUEUE's
         # expected_previous_token matches it verbatim (robust to window trims).
         playback_info["current_token"] = handler_input.request_envelope.request.token
@@ -648,6 +655,10 @@ class PlaybackStartedEventHandler(AbstractRequestHandler):
             queue_index=playback_info.get('index', 0))
 
         if reconciliation and reconciliation.get('ignored'):
+            if reconciliation['ignored'] == 'duplicate queued start':
+                # The first POST may have committed but lost its HTTP response.
+                # Keep the accepted token locally so NearlyFinished can enqueue.
+                return handler_input.response_builder.response
             playback_info.clear()
             playback_info.update(before_start)
             actual = getattr(getattr(handler_input.request_envelope.context, 'audio_player', None), 'token', None)
@@ -686,13 +697,17 @@ class PlaybackFinishedEventHandler(AbstractRequestHandler):
 
         token = getattr(handler_input.request_envelope.request, 'token', None)
         if token and playback_info.get('current_token') and token != playback_info['current_token']:
+            handler_input.request_envelope._musicbox_state_loaded = False
             return handler_input.response_builder.response
         playback_info["in_playback_session"] = False
         playback_info["has_previous_playback_session"] = False
         playback_info["next_stream_enqueued"] = False
 
         # Notify server: playback finished (song ended naturally)
-        player._notify_server(handler_input, 'finished')
+        result = player._notify_server(handler_input, 'finished', video_id=player._parse_token(token or '')[1])
+        if result and result.get('ignored'):
+            # Started may already have saved the successor during this POST.
+            handler_input.request_envelope._musicbox_state_loaded = False
 
         return handler_input.response_builder.response
 
@@ -796,14 +811,24 @@ class PlaybackFailedEventHandler(AbstractRequestHandler):
         logger.info("Playback Failed: {}".format(
             handler_input.request_envelope.request.error))
 
+        failed = handler_input.request_envelope.request
+        token = getattr(failed, 'token', None)
+        if token and playback_info.get('current_token') and token != playback_info['current_token']:
+            # A failed prefetch or interrupted older occurrence must never
+            # issue Stop against the audio currently playing on the Echo.
+            decision = playback_info.get('next_decision') or {}
+            if decision.get('decision_id') and token.split('|')[2:3] == ['q' + decision['decision_id']]:
+                player._notify_server(handler_input, 'failed', video_id=player._parse_token(token)[1])
+                playback_info['next_stream_enqueued'] = False
+            else:
+                handler_input.request_envelope._musicbox_state_loaded = False
+            return handler_input.response_builder.response
         playback_info["in_playback_session"] = False
         playback_info["next_stream_enqueued"] = False
         # A failed current track is terminal. Clear Alexa's AudioPlayer queue so
         # an already-enqueued next item cannot start automatically, and leave
         # the failed item selected for an explicit user retry or selection.
-        failed = handler_input.request_envelope.request
         error = getattr(failed, 'error', None)
-        token = getattr(failed, 'token', None)
         # Failure must carry its own stream identity; an unscoped 'stopped'
         # could pause a newer selection and conceal the reason from clients.
         player._notify_server(handler_input, 'failed',

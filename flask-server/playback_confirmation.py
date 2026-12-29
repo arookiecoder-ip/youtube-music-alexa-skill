@@ -73,7 +73,9 @@ def build_playback_confirmation(runtime):
     PLAYBACK_BUFFERING_FEEDBACK_DELAY = 4.0
 
     def _download_in_progress(video_id):
-        """Compatibility watchdog query: only URL preparation can be pending."""
+        with runtime._np_lock:
+            if runtime._echo_opening_locked(video_id):
+                return True
         return runtime._audio_jobs.contains(runtime._audio_job_key(video_id))
 
     def _watch_playback_confirmation(serial, video_id, resend, expected=None):
@@ -196,7 +198,7 @@ def build_playback_confirmation(runtime):
                 if not _still_relevant():
                     return
             runtime.logger.warning("[playback-watchdog] no confirmation for %s in %ss, retrying once", video_id, runtime.PLAYBACK_CONFIRM_TIMEOUT)
-            if not _still_relevant():
+            if _confirmed() or not _still_relevant():
                 return
             disable = getattr(runtime.alexa_remote.remote, 'disable_control_launch', None)
             if callable(disable):

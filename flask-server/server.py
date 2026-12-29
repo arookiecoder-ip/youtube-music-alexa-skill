@@ -3344,6 +3344,23 @@ _alexa_queue_sync_slot_registry = _PlayerStateRegistry(factory=lambda identity: 
 _alexa_queue_sync_slot = _PlayerStateView(_alexa_queue_sync_slot_registry)
 
 
+def _echo_successor_locked():
+    queue = _now_playing.get('queue') or []
+    current = _now_playing.get('video_id')
+    index = _now_playing.get('queue_index')
+    pending = _now_playing.get('_alexa_pending') or {}
+    target = _resolve_next_track(queue, current, index)
+    if (target is None and queue and index == len(queue) - 1
+            and pending.get('current_video') == current and pending.get('loop')):
+        target = queue[0]
+    return target
+
+
+def _echo_opening_locked(video_id):
+    key = (video_id, _now_playing.get('alexa_intent_at'), _playback_output.snapshot()['output_token'])
+    return bool(_now_playing.get('_echo_opening', {}).get(key))
+
+
 def _schedule_alexa_queue_sync():
     """Coalesce queue edits only after a protocol-2 skill buffered a successor."""
     with _np_lock:
@@ -3357,6 +3374,11 @@ def _schedule_alexa_queue_sync():
                 pending['token'] != _now_playing.get('alexa_token') or
                 pending['current_video'] != _now_playing.get('video_id') or
                 pending['intent_at'] != _now_playing.get('alexa_intent_at')):
+            return
+        # Invoking the skill can briefly duck Echo audio. Editing the tail
+        # behind an already validated successor needs no device command.
+        if pending.get('queued_token') and (_echo_successor_locked() or {}).get('video_id') == pending['next_video']:
+            pending['queue_signature'] = _alexa_queue_signature_locked()
             return
         expected = dict(pending)
         serial = output.get('output_serial') or _now_playing.get('serial')

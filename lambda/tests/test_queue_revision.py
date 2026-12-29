@@ -127,6 +127,16 @@ class QueueRevisionTests(unittest.TestCase):
             player.Controller.replace_pending(hi, '0|A|attempt')
         fetch.assert_not_called()
 
+    def test_rejected_replacement_does_not_reorder_the_local_window(self):
+        hi, info = self.handler()
+        with mock.patch.object(player.Api, 'next_track', side_effect=lambda *a: self.decision(hi)), \
+                mock.patch.object(player.Api, 'get_stream', return_value=(_node(audio_url='https://cached/C'), None)), \
+                mock.patch.object(player.Api, 'validate_next', return_value=False):
+            player.Controller.replace_pending(hi, '0|A|attempt')
+        self.assertEqual(hi.response_builder.directives, [])
+        self.assertEqual(info['play_order'], [0, 1, 2])
+        self.assertEqual(info['index'], 0)
+
     def test_empty_queue_clears_buffer_only(self):
         hi, info = self.handler()
         with mock.patch.object(player.Api, 'next_track', side_effect=lambda *a: self.decision(hi, None)), mock.patch.object(player.Api, 'validate_next', return_value=True):
